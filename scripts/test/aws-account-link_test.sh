@@ -8,9 +8,9 @@ cat > "$T/bin/aws" <<'STUB'
 #!/usr/bin/env bash
 echo "aws $*" >> "$LOG"
 case "$*" in
-  "iam get-role"*) [ -n "${EXISTS:-}" ] && echo '{"Role":{"Arn":"arn:aws:iam::210847396512:role/acme"}}' && exit 0; exit 254 ;;
+  "iam get-role"*) [ -n "${EXISTS:-}" ] && echo '{"Role":{"Arn":"arn:aws:iam::444455556666:role/acme"}}' && exit 0; exit 254 ;;
   "iam list-role-tags"*) echo "{\"Tags\":[{\"Key\":\"facets-setup-link\",\"Value\":\"${OWNER:-}\"}]}" ;;
-  "iam create-role"*) echo '{"Role":{"Arn":"arn:aws:iam::210847396512:role/acme"}}' ;;
+  "iam create-role"*) echo '{"Role":{"Arn":"arn:aws:iam::444455556666:role/acme"}}' ;;
 esac
 STUB
 cat > "$T/bin/curl" <<'STUB'
@@ -35,38 +35,58 @@ ok() { grep -qF -- "$1" "$LOG" && echo "ok   $2" || { echo "FAIL $2"; fail=1; };
 no() { grep -qF -- "$1" "$LOG" && { echo "FAIL $2"; fail=1; } || echo "ok   $2"; }
 run() { LOG="$T/log"; : > "$LOG"; export LOG PATH="$T/bin:$PATH" CP_SCHEME=http; bash "$S" "$@" >"$T/out" 2>&1; }
 
-run cp.example:8080 acme hook1 313496281593 --policy "$T/policy.json"; rc=$?
+run cp.example:8080 acme hook1 111122223333 --policy "$T/policy.json"; rc=$?
 [ $rc = 0 ] && echo "ok   new role exit 0" || { echo "FAIL new role exit $rc"; cat "$T/out"; fail=1; }
 ok "iam create-role --role-name acme" "role created"
 ok "Key=facets-setup-link,Value=hook1" "role tagged with the link"
-ok 'arn:aws:iam::313496281593:root' "trust names the Facets account"
+ok 'arn:aws:iam::111122223333:root' "trust names the Facets account"
 ok '"sts:ExternalId":' "trust requires an external id"
 ok "iam put-role-policy --role-name acme --policy-name acme-Policy --policy-document file://$T/policy.json" "policy from --policy attached"
 no "facets-schemas/scripts/aws-policy.json" "hosted policy not downloaded"
 ok "http://cp.example:8080/public/v1/link-aws" "callback URL"
 no " -k " "no curl -k"
-grep '^curl' "$LOG" | grep -qE '"webhookId":"hook1","payload":\{"externalId":"[0-9a-f-]{36}","iamRole":"arn:aws:iam::210847396512:role/acme","name":"acme"\}' \
+grep '^curl' "$LOG" | grep -qE '"webhookId":"hook1","payload":\{"externalId":"[0-9a-f-]{36}","iamRole":"arn:aws:iam::444455556666:role/acme","name":"acme"\}' \
   && echo "ok   exact callback body" || { echo "FAIL exact callback body"; grep '^curl' "$LOG"; fail=1; }
 ext_trust=$(grep -o '"sts:ExternalId":"[^"]*"' "$LOG" | head -1 | cut -d'"' -f4)
 grep '^curl' "$LOG" | grep -qF "\"externalId\":\"$ext_trust\"" && echo "ok   same external id in trust and callback" || { echo "FAIL external id mismatch"; fail=1; }
 
-EXISTS=1 OWNER=hook1 run cp.example acme hook1 313496281593 --policy "$T/policy.json"; rc=$?
+EXISTS=1 OWNER=hook1 run cp.example acme hook1 111122223333 --policy "$T/policy.json"; rc=$?
 [ $rc = 0 ] && echo "ok   rerun exit 0" || { echo "FAIL rerun exit $rc"; cat "$T/out"; fail=1; }
 ok "iam update-assume-role-policy --role-name acme" "rerun: trust updated"
 no "iam create-role" "rerun: role not recreated"
 
-EXISTS=1 OWNER=someone-else run cp.example acme hook1 313496281593 --policy "$T/policy.json"; rc=$?
+EXISTS=1 OWNER=someone-else run cp.example acme hook1 111122223333 --policy "$T/policy.json"; rc=$?
 [ $rc != 0 ] && grep -q "was not created by this setup link" "$T/out" && echo "ok   foreign role refused" || { echo "FAIL foreign role rc=$rc"; fail=1; }
 no "update-assume-role-policy" "foreign role: trust untouched"
 no "put-role-policy" "foreign role: policy untouched"
 no "^curl" "foreign role: no callback"
 
-CURL_FAIL=1 run cp.example acme hook1 313496281593 --policy "$T/policy.json"; rc=$?
+CURL_FAIL=1 run cp.example acme hook1 111122223333 --policy "$T/policy.json"; rc=$?
 [ $rc != 0 ] && grep -q "bad link" "$T/out" && echo "ok   rejected callback fails with the server message" || { echo "FAIL callback failure rc=$rc"; fail=1; }
 
-for bad in "cp.example acme hook1 12 --policy $T/policy.json" "cp.example 'bad name' hook1 313496281593 --policy $T/policy.json" "cp.example acme '' 313496281593 --policy $T/policy.json" "cp.example acme hook1 313496281593 --policy /nonexistent" "cp.example acme hook1 313496281593 --policy $T/bad-policy.json" "'cp.example/x' acme hook1 313496281593 --policy $T/policy.json"; do
+for bad in "cp.example acme hook1 12 --policy $T/policy.json" "cp.example 'bad name' hook1 111122223333 --policy $T/policy.json" "cp.example acme '' 111122223333 --policy $T/policy.json" "cp.example acme hook1 111122223333 --policy /nonexistent" "cp.example acme hook1 111122223333 --policy $T/bad-policy.json" "'cp.example/x' acme hook1 111122223333 --policy $T/policy.json"; do
   eval "run $bad"; rc=$?
   [ $rc != 0 ] && ! grep -q '^aws iam create-role' "$LOG" && ! grep -q '^curl' "$LOG" && echo "ok   bad args rejected: $bad" || { echo "FAIL bad args: $bad"; fail=1; }
+done
+
+# Without --trusted-role the trust is unchanged: no aws:PrincipalArn condition.
+run cp.example acme hook1 111122223333 --policy "$T/policy.json"
+no 'aws:PrincipalArn' "no trusted roles: account-wide trust as before"
+
+# --trusted-role limits the trust to those Facets roles (duplicates once), external id kept.
+R1=arn:aws:iam::111122223333:role/example-cp-role R2=arn:aws:iam::111122223333:role/team/example-release-role
+run cp.example acme hook1 111122223333 --policy "$T/policy.json" --trusted-role "$R1" --trusted-role "$R2" --trusted-role "$R1"; rc=$?
+[ $rc = 0 ] && echo "ok   trusted roles exit 0" || { echo "FAIL trusted roles exit $rc"; cat "$T/out"; fail=1; }
+grep '^aws iam create-role' "$LOG" | grep -qF "\"aws:PrincipalArn\":[\"$R1\",\"$R2\"]" && echo "ok   trust lists exactly the trusted roles" || { echo "FAIL PrincipalArn condition"; grep '^aws iam create-role' "$LOG"; fail=1; }
+ok '"sts:ExternalId":' "trusted roles: external id still required"
+ok 'arn:aws:iam::111122223333:root' "trusted roles: principal stays the Facets account"
+grep -q "trusted only by" "$T/out" && echo "ok   summary names the trusted roles" || { echo "FAIL summary"; fail=1; }
+EXISTS=1 OWNER=hook1 run cp.example acme hook1 111122223333 --policy "$T/policy.json" --trusted-role "$R1"
+grep '^aws iam update-assume-role-policy' "$LOG" | grep -qF "\"aws:PrincipalArn\":[\"$R1\"]" && echo "ok   rerun narrows an existing role's trust" || { echo "FAIL rerun PrincipalArn"; fail=1; }
+
+for bad in "--trusted-role arn:aws:iam::999999999999:role/x" "--trusted-role arn:aws:iam::111122223333:user/x" "--trusted-role 'arn:aws:iam::111122223333:role/a b'" "--trusted-role" "--bogus x"; do
+  eval "run cp.example acme hook1 111122223333 --policy $T/policy.json $bad"; rc=$?
+  [ $rc != 0 ] && ! grep -q '^aws iam' "$LOG" && ! grep -q '^curl' "$LOG" && echo "ok   bad trusted role refused before any change: $bad" || { echo "FAIL bad trusted role: $bad"; fail=1; }
 done
 
 # The original 4-argument flow keeps its usage line and still rejects a wrong argument count.
