@@ -8,9 +8,9 @@ cat > "$T/bin/aws" <<'STUB'
 #!/usr/bin/env bash
 echo "aws $*" >> "$LOG"
 case "$*" in
-  "iam get-role"*) [ -n "${EXISTS:-}" ] && echo '{"Role":{"Arn":"arn:aws:iam::210847396512:role/acme"}}' && exit 0; exit 254 ;;
+  "iam get-role"*) [ -n "${EXISTS:-}" ] && echo '{"Role":{"Arn":"arn:aws:iam::444455556666:role/acme"}}' && exit 0; exit 254 ;;
   "iam list-role-tags"*) echo "{\"Tags\":[{\"Key\":\"facets-setup-link\",\"Value\":\"${OWNER:-}\"}]}" ;;
-  "iam create-role"*) echo '{"Role":{"Arn":"arn:aws:iam::210847396512:role/acme"}}' ;;
+  "iam create-role"*) echo '{"Role":{"Arn":"arn:aws:iam::444455556666:role/acme"}}' ;;
 esac
 STUB
 cat > "$T/bin/curl" <<'STUB'
@@ -45,7 +45,7 @@ ok "iam put-role-policy --role-name acme --policy-name acme-Policy --policy-docu
 no "facets-schemas/scripts/aws-policy.json" "hosted policy not downloaded"
 ok "http://cp.example:8080/public/v1/link-aws" "callback URL"
 no " -k " "no curl -k"
-grep '^curl' "$LOG" | grep -qE '"webhookId":"hook1","payload":\{"externalId":"[0-9a-f-]{36}","iamRole":"arn:aws:iam::210847396512:role/acme","name":"acme"\}' \
+grep '^curl' "$LOG" | grep -qE '"webhookId":"hook1","payload":\{"externalId":"[0-9a-f-]{36}","iamRole":"arn:aws:iam::444455556666:role/acme","name":"acme"\}' \
   && echo "ok   exact callback body" || { echo "FAIL exact callback body"; grep '^curl' "$LOG"; fail=1; }
 ext_trust=$(grep -o '"sts:ExternalId":"[^"]*"' "$LOG" | head -1 | cut -d'"' -f4)
 grep '^curl' "$LOG" | grep -qF "\"externalId\":\"$ext_trust\"" && echo "ok   same external id in trust and callback" || { echo "FAIL external id mismatch"; fail=1; }
