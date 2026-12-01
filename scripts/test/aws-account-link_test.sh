@@ -69,6 +69,26 @@ for bad in "cp.example acme hook1 12 --policy $T/policy.json" "cp.example 'bad n
   [ $rc != 0 ] && ! grep -q '^aws iam create-role' "$LOG" && ! grep -q '^curl' "$LOG" && echo "ok   bad args rejected: $bad" || { echo "FAIL bad args: $bad"; fail=1; }
 done
 
+# Without --trusted-role the trust is unchanged: no aws:PrincipalArn condition.
+run cp.example acme hook1 313496281593 --policy "$T/policy.json"
+no 'aws:PrincipalArn' "no trusted roles: account-wide trust as before"
+
+# --trusted-role limits the trust to those Facets roles (duplicates once), external id kept.
+R1=arn:aws:iam::313496281593:role/saas-cp-control-plane-42-ar R2=arn:aws:iam::313496281593:role/team/rp-irsa-42
+run cp.example acme hook1 313496281593 --policy "$T/policy.json" --trusted-role "$R1" --trusted-role "$R2" --trusted-role "$R1"; rc=$?
+[ $rc = 0 ] && echo "ok   trusted roles exit 0" || { echo "FAIL trusted roles exit $rc"; cat "$T/out"; fail=1; }
+grep '^aws iam create-role' "$LOG" | grep -qF "\"aws:PrincipalArn\":[\"$R1\",\"$R2\"]" && echo "ok   trust lists exactly the trusted roles" || { echo "FAIL PrincipalArn condition"; grep '^aws iam create-role' "$LOG"; fail=1; }
+ok '"sts:ExternalId":' "trusted roles: external id still required"
+ok 'arn:aws:iam::313496281593:root' "trusted roles: principal stays the Facets account"
+grep -q "trusted only by" "$T/out" && echo "ok   summary names the trusted roles" || { echo "FAIL summary"; fail=1; }
+EXISTS=1 OWNER=hook1 run cp.example acme hook1 313496281593 --policy "$T/policy.json" --trusted-role "$R1"
+grep '^aws iam update-assume-role-policy' "$LOG" | grep -qF "\"aws:PrincipalArn\":[\"$R1\"]" && echo "ok   rerun narrows an existing role's trust" || { echo "FAIL rerun PrincipalArn"; fail=1; }
+
+for bad in "--trusted-role arn:aws:iam::999999999999:role/x" "--trusted-role arn:aws:iam::313496281593:user/x" "--trusted-role 'arn:aws:iam::313496281593:role/a b'" "--trusted-role" "--bogus x"; do
+  eval "run cp.example acme hook1 313496281593 --policy $T/policy.json $bad"; rc=$?
+  [ $rc != 0 ] && ! grep -q '^aws iam' "$LOG" && ! grep -q '^curl' "$LOG" && echo "ok   bad trusted role refused before any change: $bad" || { echo "FAIL bad trusted role: $bad"; fail=1; }
+done
+
 # The original 4-argument flow keeps its usage line and still rejects a wrong argument count.
 run a b c; rc=$?
 [ $rc = 1 ] && grep -q "Usage: .*<ACCOUNT_ID> \[--policy" "$T/out" && echo "ok   legacy arg count unchanged" || { echo "FAIL legacy usage rc=$rc"; fail=1; }
