@@ -10,12 +10,12 @@
     "scope": "REGIONAL",
     "rule_groups": {
       "rule1": {
-        "arn": "arn:aws:wafv2:ap-south-1:338360549315:regional/rulegroup/test/49c6912b-5401-49ca-a3ed-02325baab5aa"
+        "arn": "arn:aws:wafv2:ap-south-1:111122223333:regional/rulegroup/test/00000000-0000-0000-0000-000000000000"
       }
     },
     "resource_arns": {
       "test": {
-        "arn:aws:elasticloadbalancing:ap-south-1:338360549315:loadbalancer/app/k8s-default-awsalb01-deb18e9e1c/be085e94f9aaf842"
+        "arn": "arn:aws:elasticloadbalancing:ap-south-1:111122223333:loadbalancer/app/example-alb/0123456789abcdef"
       }
     },
     "default_action": {
