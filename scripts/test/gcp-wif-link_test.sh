@@ -16,7 +16,7 @@ case "$*" in
   "projects list"*) printf '%s\n' other-proj my-proj ;;
   "projects describe"*) echo 123456 ;;
   *"pools describe"*"--format=value(state)"*) [ "${EXISTS:-}" = 1 ] && echo ACTIVE ;;
-  *get-iam-policy*) [ -n "${OLDBIND:-}" ] && echo "principalSet://iam.googleapis.com/projects/123456/locations/global/workloadIdentityPools/facets-cp-pool/attribute.aws_account/313496281593" ;;
+  *get-iam-policy*) [ -n "${OLDBIND:-}" ] && echo "principalSet://iam.googleapis.com/projects/123456/locations/global/workloadIdentityPools/facets-cp-pool/attribute.aws_account/111122223333" ;;
   *describe*) [ "${EXISTS:-}" = 1 ] || exit 1 ;;
 esac
 exit 0
@@ -133,7 +133,7 @@ calls=$(grep -c '^curl .*link-gcp' "$LOG")
 [ $rc != 0 ] && grep -q "bad link" "$T/out" && grep -q "HTTP 400" "$T/out" && echo "ok   rejected callback fails with the server message" || { echo "FAIL callback failure rc=$rc"; cat "$T/out"; fail=1; }
 
 OLDBIND=1 run cp.example acme hook1 --grants "$T/full.json"
-ok "remove-iam-policy-binding facets-acme@my-proj.iam.gserviceaccount.com --project my-proj --role roles/iam.workloadIdentityUser --member principalSet://iam.googleapis.com/projects/123456/locations/global/workloadIdentityPools/facets-cp-pool/attribute.aws_account/313496281593" "rerun: old AWS-based binding removed"
+ok "remove-iam-policy-binding facets-acme@my-proj.iam.gserviceaccount.com --project my-proj --role roles/iam.workloadIdentityUser --member principalSet://iam.googleapis.com/projects/123456/locations/global/workloadIdentityPools/facets-cp-pool/attribute.aws_account/111122223333" "rerun: old AWS-based binding removed"
 grep -q 'Removing old AWS-based binding' "$T/out" && echo "ok   removal logged" || { echo "FAIL removal log"; fail=1; }
 
 echo '{"projectRoles":["roles/owner"],"apis":[]}' > "$T/nomode.json"
