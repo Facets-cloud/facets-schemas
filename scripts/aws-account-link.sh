@@ -1,13 +1,22 @@
 #!/bin/bash
 
 # Setup links (control plane /v2/setup/<id>) pass the policy to apply as a file:
-#   aws-account-link.sh <CP_HOST> <NAME> <WEBHOOK_ID> <FACETS_ACCOUNT_ID> --policy policy.json
+#   aws-account-link.sh <CP_HOST> <NAME> <WEBHOOK_ID> <FACETS_ACCOUNT_ID> --policy policy.json [--trusted-role <role ARN>]...
+# Each --trusted-role limits the trust to that Facets role (aws:PrincipalArn), so
+# other roles in the Facets account can't assume this one even with the external ID.
 # That path is strict (HTTPS verified, JSON built with jq, safe to re-run) and
 # leaves the original 4-argument flow below unchanged.
-if [ "$#" -eq 6 ] && [ "$5" = "--policy" ]; then
+if [ "$#" -ge 6 ] && [ "$5" = "--policy" ]; then
     set -euo pipefail
     CP_HOST=$1 ROLE_NAME=$2 WEBHOOK_ID=$3 ACCOUNT_ID=$4 POLICY_FILE=$6
     die() { echo "ERROR: $*" >&2; exit 1; }
+    shift 6
+    TRUSTED=()
+    while [ "$#" -gt 0 ]; do
+        [ "$1" = "--trusted-role" ] && [ "$#" -ge 2 ] || die "unexpected argument: $1"
+        TRUSTED+=("$2")
+        shift 2
+    done
     command -v aws >/dev/null || die "aws CLI not found"
     command -v jq >/dev/null || die "jq not found"
     [[ "$CP_HOST" =~ ^[A-Za-z0-9.-]+(:[0-9]+)?$ ]] || die "invalid control plane host: $CP_HOST"
@@ -16,10 +25,16 @@ if [ "$#" -eq 6 ] && [ "$5" = "--policy" ]; then
     [[ "$ACCOUNT_ID" =~ ^[0-9]{12}$ ]] || die "Facets AWS account id must be 12 digits"
     [ -r "$POLICY_FILE" ] || die "policy file not readable: $POLICY_FILE"
     jq -e '.Statement | length > 0' "$POLICY_FILE" >/dev/null || die "policy file is not an IAM policy: $POLICY_FILE"
+    for arn in ${TRUSTED[@]+"${TRUSTED[@]}"}; do
+        # ponytail: + not {1,512}: macOS regex caps repeat counts at 255; length checked apart
+        [[ "$arn" =~ ^arn:aws:iam::${ACCOUNT_ID}:role/[A-Za-z0-9+=,.@_/-]+$ ]] && [ "${#arn}" -le 600 ] || die "trusted role must be a role in AWS account $ACCOUNT_ID: $arn"
+    done
 
     EXTERNAL_ID=$(uuidgen | tr '[:upper:]' '[:lower:]')
-    TRUST_POLICY=$(jq -cn --arg acct "$ACCOUNT_ID" --arg ext "$EXTERNAL_ID" \
-        '{Version:"2012-10-17",Statement:[{Effect:"Allow",Principal:{AWS:("arn:aws:iam::"+$acct+":root")},Action:"sts:AssumeRole",Condition:{StringEquals:{"sts:ExternalId":$ext}}}]}')
+    TRUSTED_JSON=$(jq -cn '$ARGS.positional | unique' --args ${TRUSTED[@]+"${TRUSTED[@]}"})
+    TRUST_POLICY=$(jq -cn --arg acct "$ACCOUNT_ID" --arg ext "$EXTERNAL_ID" --argjson roles "$TRUSTED_JSON" \
+        '{Version:"2012-10-17",Statement:[{Effect:"Allow",Principal:{AWS:("arn:aws:iam::"+$acct+":root")},Action:"sts:AssumeRole",
+          Condition:({StringEquals:{"sts:ExternalId":$ext}} | if ($roles|length) > 0 then .StringEquals["aws:PrincipalArn"]=$roles else . end)}]}')
 
     # A re-run of the same link (for example after a failed callback) updates the
     # role it created; a role this link did not create is never touched.
@@ -53,12 +68,16 @@ if [ "$#" -eq 6 ] && [ "$5" = "--policy" ]; then
         echo "The role is in place; fix the issue above and run the same command again." >&2
         exit 1
     fi
-    echo "Linked '$ROLE_NAME': role $ROLE_ARN trusted by AWS account $ACCOUNT_ID with an external ID."
+    if [ "${#TRUSTED[@]}" -gt 0 ]; then
+        echo "Linked '$ROLE_NAME': role $ROLE_ARN trusted only by ${TRUSTED[*]} with an external ID."
+    else
+        echo "Linked '$ROLE_NAME': role $ROLE_ARN trusted by AWS account $ACCOUNT_ID with an external ID."
+    fi
     exit 0
 fi
 
 if [ "$#" -ne 4 ]; then
-    echo "Usage: $0 <CP_URL> <ROLE_NAME> <WEBHOOK_ID> <ACCOUNT_ID> [--policy <policy.json>]"
+    echo "Usage: $0 <CP_URL> <ROLE_NAME> <WEBHOOK_ID> <ACCOUNT_ID> [--policy <policy.json> [--trusted-role <role ARN>]...]"
     exit 1
 fi
 
