@@ -15,8 +15,10 @@ esac
 STUB
 cat > "$T/bin/curl" <<'STUB'
 #!/usr/bin/env bash
-echo "curl $*" >> "$LOG"
-out=""; prev=""; failflag=""; for a in "$@"; do [ "$prev" = "-o" ] && out=$a; case "$a" in -f|-fsS|-fsSL|-fs) failflag=1;; esac; prev=$a; done
+# The body comes on stdin (--data-binary @-); it is logged after "<<<" so argv and body can be told apart.
+body=""; case " $* " in *" @- "*) body=$(cat) ;; esac
+echo "curl $* <<< $body" >> "$LOG"
+out=""; prev=""; failflag=""; for a in "$@"; do [ "$prev" = "-o" ] && out=$a; case "$a" in -f|-fsS|-fsSL|-fs|--fail) failflag=1;; esac; prev=$a; done
 # Like real curl: with -f an HTTP error drops the body and exits 22; without -f the
 # body is written and -w '%{http_code}' prints the status.
 if [ -n "${CURL_FAIL:-}" ]; then
@@ -33,7 +35,7 @@ echo '{"Version":"2012-10-17"}' > "$T/bad-policy.json"
 fail=0
 ok() { grep -qF -- "$1" "$LOG" && echo "ok   $2" || { echo "FAIL $2"; fail=1; }; }
 no() { grep -qF -- "$1" "$LOG" && { echo "FAIL $2"; fail=1; } || echo "ok   $2"; }
-run() { LOG="$T/log"; : > "$LOG"; export LOG PATH="$T/bin:$PATH" CP_SCHEME=http; bash "$S" "$@" >"$T/out" 2>&1; }
+run() { LOG="$T/log"; : > "$LOG"; export LOG PATH="$T/bin:$PATH" CP_SCHEME=http FACETS_ASSUME_YES="${YES-1}"; bash "$S" "$@" <"${STDIN:-/dev/null}" >"$T/out" 2>&1; }
 
 run cp.example:8080 acme hook1 111122223333 --policy "$T/policy.json"; rc=$?
 [ $rc = 0 ] && echo "ok   new role exit 0" || { echo "FAIL new role exit $rc"; cat "$T/out"; fail=1; }
@@ -92,5 +94,47 @@ done
 # The original 4-argument flow keeps its usage line and still rejects a wrong argument count.
 run a b c; rc=$?
 [ $rc = 1 ] && grep -q "Usage: .*<ACCOUNT_ID> \[--policy" "$T/out" && echo "ok   legacy arg count unchanged" || { echo "FAIL legacy usage rc=$rc"; fail=1; }
+
+# Confirmation gate. Every case above ran with FACETS_ASSUME_YES=1; these answer the prompt
+# through FACETS_PROMPT_IN (the terminal stand-in) instead.
+echo 1 > "$T/mode1"; echo no > "$T/no"; echo yes > "$T/yes"
+argv_has() { grep '^curl' "$LOG" | sed 's/ <<< .*//' | grep -qF -- "$1"; }
+
+# The spoof from the review: a foreign "Facets" account and host. Shown, then aborted on "no".
+YES=0 STDIN="$T/mode1" FACETS_PROMPT_IN="$T/no" run evil-cp.attacker.example my-role 64b0c0ffee 999999999999; rc=$?
+[ $rc != 0 ] && grep -q "Aborted. Nothing was changed." "$T/out" && echo "ok   spoof: aborted without yes" || { echo "FAIL spoof abort rc=$rc"; cat "$T/out"; fail=1; }
+grep -q "AWS account 999999999999" "$T/out" && grep -q "https://evil-cp.attacker.example" "$T/out" && grep -q "WARNING: evil-cp.attacker.example is not a Facets-hosted" "$T/out" \
+  && echo "ok   spoof: summary shows trusted account, host and warning" || { echo "FAIL spoof summary"; cat "$T/out"; fail=1; }
+grep -q "admin-level, includes iam:\*" "$T/out" && echo "ok   spoof: summary names the permissions" || { echo "FAIL permission summary"; fail=1; }
+no "iam create-role" "spoof: no role created"
+grep -q '^curl' "$LOG" && { echo "FAIL spoof: curl called"; fail=1; } || echo "ok   spoof: no callback"
+
+# No terminal to ask on: refuse, never assume yes.
+YES=0 STDIN="$T/mode1" FACETS_PROMPT_IN=/nonexistent run cp.console.facets.cloud acme hook1 111122223333; rc=$?
+[ $rc != 0 ] && grep -q "no terminal to confirm on" "$T/out" && ! grep -q '^aws iam create-role' "$LOG" && echo "ok   no terminal: refused" || { echo "FAIL no terminal rc=$rc"; fail=1; }
+
+# Typed yes on a Facets host: no warning, legacy flow proceeds as before.
+YES=0 STDIN="$T/mode1" FACETS_PROMPT_IN="$T/yes" run acme.console.facets.cloud acme hook1 111122223333; rc=$?
+[ $rc = 0 ] && echo "ok   legacy: proceeds after yes" || { echo "FAIL legacy yes rc=$rc"; cat "$T/out"; fail=1; }
+grep -q WARNING "$T/out" && { echo "FAIL facets host warned"; fail=1; } || echo "ok   legacy: no warning for *.console.facets.cloud"
+
+# --yes (anywhere in the arguments) skips the prompt; spoof host still warned about.
+YES=0 STDIN="$T/mode1" run evil-cp.attacker.example my-role 64b0c0ffee 999999999999 --yes; rc=$?
+[ $rc = 0 ] && grep -q WARNING "$T/out" && echo "ok   --yes: proceeds, still warns" || { echo "FAIL --yes rc=$rc"; cat "$T/out"; fail=1; }
+ok "iam create-role --role-name my-role" "--yes: role created"
+ok "iam put-role-policy --role-name my-role --policy-name my-role-Policy --policy-document file://" "--yes: embedded policy attached"
+no "aws-policy.json" "legacy: policy not downloaded"
+ok "https://evil-cp.attacker.example/public/v1/link-aws" "legacy: callback over https"
+no " -k " "legacy: no curl -k"
+ok "--proto =https --tlsv1.2" "legacy: https only, TLS 1.2+"
+argv_has "externalId" && { echo "FAIL legacy: body in curl argv"; fail=1; } || echo "ok   legacy: body not in curl argv"
+grep '^curl' "$LOG" | grep -qE '<<< \{"payload":\{"externalId":"[0-9A-Fa-f-]{36}","iamRole":"arn:aws:iam::444455556666:role/acme","name":"my-role"\},"webhookId":"64b0c0ffee"\}' \
+  && echo "ok   legacy: exact callback body on stdin" || { echo "FAIL legacy body"; grep '^curl' "$LOG"; fail=1; }
+
+# Legacy flow now takes --trusted-role too; it lands in the trust policy.
+STDIN="$T/mode1" run acme.console.facets.cloud acme hook1 111122223333 --trusted-role "$R1"; rc=$?
+grep '^aws iam create-role' "$LOG" | grep -qF "\"aws:PrincipalArn\":[\"$R1\"]" && echo "ok   legacy: --trusted-role narrows trust" || { echo "FAIL legacy trusted role rc=$rc"; cat "$T/out"; fail=1; }
+STDIN="$T/mode1" run acme.console.facets.cloud acme hook1 999999999999x; rc=$?
+[ $rc != 0 ] && ! grep -q '^aws iam' "$LOG" && echo "ok   legacy: bad account id refused" || { echo "FAIL legacy account id"; fail=1; }
 
 exit $fail

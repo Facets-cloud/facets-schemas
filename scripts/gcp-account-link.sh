@@ -1,8 +1,41 @@
-#!/bin/bash
+#!/usr/bin/env bash
+# Usage: gcp-account-link.sh <CP_URL> <PRINCIPAL_NAME> <WEBHOOK_ID> [--yes]
+# Before changing anything the script shows what it will do and asks for a typed "yes";
+# --yes (or FACETS_ASSUME_YES=1) skips that prompt.
+# No set -e: each step's status is checked below, and API enabling runs as background jobs.
 
-# Check if CP_URL, PRINCIPAL_NAME, and WEBHOOK_ID were provided as arguments
+# --- Shared by the link scripts. Each one is downloaded on its own, so this block is copied, not sourced.
+ASSUME_YES=${FACETS_ASSUME_YES:-0}
+_args=()
+for _a in "$@"; do case "$_a" in -y|--yes) ASSUME_YES=1 ;; *) _args+=("$_a") ;; esac; done
+set -- ${_args[@]+"${_args[@]}"}
+die() { echo "ERROR: $*" >&2; exit 1; }
+check_host() { [[ "$1" =~ ^[A-Za-z0-9.-]+(:[0-9]+)?$ ]] || die "invalid control plane host: $1"; }
+# confirm <cp host> <line>...: show what will change and where the result goes, then require a typed "yes".
+confirm() {
+    local host=$1 reply=""; shift
+    {
+        echo; echo "This will:"; printf '  - %s\n' "$@"
+        echo "  - send the result to the Facets control plane at https://$host"
+        case "${host%:*}" in
+            *.facets.cloud|*.facetsapp.cloud) ;;
+            *) echo; echo "WARNING: $host is not a Facets-hosted control plane (*.facets.cloud, *.facetsapp.cloud)."
+               echo "Continue only if it is your own Facets control plane and you copied this command from it." ;;
+        esac
+        echo
+    } >&2
+    [ "$ASSUME_YES" = 1 ] && return 0
+    printf "Type 'yes' to continue: " >&2
+    # The terminal, not stdin, so this still asks when the script is piped in.
+    if ! read -r reply 2>/dev/null < "${FACETS_PROMPT_IN:-/dev/tty}"; then
+        echo >&2; die "no terminal to confirm on; re-run with --yes to skip the confirmation"
+    fi
+    [ "$reply" = yes ] || { echo "Aborted. Nothing was changed." >&2; exit 1; }
+}
+# --- end of shared block
+
 if [ "$#" -ne 3 ]; then
-    echo "Usage: $0 <CP_URL> <PRINCIPAL_NAME> <WEBHOOK_ID>"
+    echo "Usage: $0 <CP_URL> <PRINCIPAL_NAME> <WEBHOOK_ID> [--yes]"
     exit 1
 fi
 
@@ -10,15 +43,19 @@ CP_URL=$1
 ACCOUNT_NAME="$2"
 # Concatenate "facets-" with the provided principal name
 PRINCIPAL_NAME="facets-$2"
-ROLE_NAME=$(echo $PRINCIPAL_NAME | tr '-' '_')
 
 WEBHOOK_ID=$3
+check_host "$CP_URL"
+[[ "$ACCOUNT_NAME" =~ ^[A-Za-z0-9_.-]+$ ]] || die "invalid account name: $ACCOUNT_NAME"
+[ -n "$WEBHOOK_ID" ] || die "webhook id is required"
+command -v jq >/dev/null || die "jq not found"
 
 # Prompt for access mode
 echo "Select access mode:"
 echo "  1) Write access (default) - Use this to provision environments in GCP using Facets"
 echo "  2) Read-only access - Use this to discover Facets blueprint from existing setup"
-read -p "Enter choice [1]: " ACCESS_MODE
+ACCESS_MODE=""
+read -r -p "Enter choice [1]: " ACCESS_MODE
 
 # Default to write mode if empty
 ACCESS_MODE=${ACCESS_MODE:-1}
@@ -30,32 +67,22 @@ if [ "$ACCESS_MODE" = "2" ]; then
     if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/gcp-account-link-reader.sh" ]; then
         echo "Executing local reader script..."
         echo ""
-        chmod +x "$SCRIPT_DIR/gcp-account-link-reader.sh" 2>/dev/null || true
-        bash "$SCRIPT_DIR/gcp-account-link-reader.sh" "$CP_URL" "$ACCOUNT_NAME" "$WEBHOOK_ID"
+        FACETS_ASSUME_YES=$ASSUME_YES bash "$SCRIPT_DIR/gcp-account-link-reader.sh" "$CP_URL" "$ACCOUNT_NAME" "$WEBHOOK_ID"
         exit $?
     fi
 
     echo "Read-only mode selected. Downloading reader script..."
+    # ponytail: still fetched at run time (verified TLS, --fail); pin by commit SHA or inline it once scripts are versioned.
     READER_SCRIPT_URL="https://facets-cloud.github.io/facets-schemas/scripts/gcp-account-link-reader.sh"
-    TEMP_SCRIPT=$(mktemp /tmp/gcp-account-link-reader.XXXXXX.sh)
-
-    curl -fsSL "$READER_SCRIPT_URL" -o "$TEMP_SCRIPT"
-
-    if [ $? -ne 0 ]; then
-        echo "Failed to download reader script from $READER_SCRIPT_URL"
-        rm -f "$TEMP_SCRIPT"
-        exit 1
-    fi
-
-    chmod +x "$TEMP_SCRIPT" 2>/dev/null || true
+    TEMP_DIR=$(mktemp -d)
+    trap 'rm -rf "$TEMP_DIR"' EXIT
+    curl --fail --silent --show-error --proto '=https' --tlsv1.2 "$READER_SCRIPT_URL" -o "$TEMP_DIR/reader.sh" \
+        || die "failed to download reader script from $READER_SCRIPT_URL"
 
     echo "Executing reader script..."
     echo ""
-    bash "$TEMP_SCRIPT" "$CP_URL" "$ACCOUNT_NAME" "$WEBHOOK_ID"
-    EXIT_CODE=$?
-
-    rm -f "$TEMP_SCRIPT"
-    exit $EXIT_CODE
+    FACETS_ASSUME_YES=$ASSUME_YES bash "$TEMP_DIR/reader.sh" "$CP_URL" "$ACCOUNT_NAME" "$WEBHOOK_ID"
+    exit $?
 elif [ "$ACCESS_MODE" != "1" ]; then
     echo "Invalid choice. Defaulting to write access mode."
 fi
@@ -83,9 +110,11 @@ fi
 
 # Display projects and prompt for choice
 echo "Please select a project by number:"
+PROJECT_ID=""
 IFS=$'\n' # Ensure we split lines on newlines
+# shellcheck disable=SC2086 # split on the newlines set just above
 select PROJECT_LINE in $PROJECTS; do
-    PROJECT_ID=$(echo $PROJECT_LINE | cut -d":" -f2)
+    PROJECT_ID=$(echo "$PROJECT_LINE" | cut -d":" -f2)
     if [ -n "$PROJECT_ID" ]; then
         echo "You have selected project '$PROJECT_ID'"
         break
@@ -93,6 +122,13 @@ select PROJECT_LINE in $PROJECTS; do
         echo "Invalid selection. Please select a number from the list."
     fi
 done
+[ -n "$PROJECT_ID" ] || die "no project selected"
+IFS=$' \t\n'
+
+confirm "$CP_URL" \
+    "enable the APIs Facets needs in GCP project $PROJECT_ID" \
+    "create service account $PRINCIPAL_NAME@$PROJECT_ID.iam.gserviceaccount.com (or reuse it) and grant it roles/owner on project $PROJECT_ID" \
+    "create a key for that service account and send it to Facets (it is not shown here)"
 
 # Set the project context
 gcloud config set project "$PROJECT_ID" &>/dev/null
@@ -166,10 +202,11 @@ fi
 # leftover key file from an earlier run would otherwise be at risk of being sent
 # instead of the key we just created, and an owner-grade key should not be left
 # lying around after the script finishes.
-KEY_FILE="$(mktemp).json"
-trap 'rm -f "$KEY_FILE"' EXIT
+KEY_DIR=$(mktemp -d)
+trap 'rm -rf "$KEY_DIR"' EXIT
+KEY_FILE="$KEY_DIR/key.json"
 
-KEY_ERROR_FILE=$(mktemp /tmp/gcp-key-error.XXXXXX)
+KEY_ERROR_FILE="$KEY_DIR/key-error"
 gcloud iam service-accounts keys create "$KEY_FILE" --iam-account="$SA_EMAIL" >/dev/null 2>"$KEY_ERROR_FILE"
 
 if [ $? -ne 0 ]; then
@@ -182,7 +219,7 @@ rm -f "$KEY_ERROR_FILE"
 
 echo "Service Account key generated successfully."
 
-OWNER_ERROR_FILE=$(mktemp /tmp/gcp-owner-error.XXXXXX)
+OWNER_ERROR_FILE="$KEY_DIR/owner-error"
 gcloud projects add-iam-policy-binding "$PROJECT_ID" --member="serviceAccount:$SA_EMAIL" --role="roles/owner" --condition=None --quiet >/dev/null 2>"$OWNER_ERROR_FILE"
 
 if [ $? -ne 0 ]; then
@@ -235,18 +272,19 @@ if ! wait_for_key_to_become_usable; then
     exit 1
 fi
 
-# Base64 encode the service account key JSON
-SERVICE_ACCOUNT_KEY_BASE64=$(base64 < "$KEY_FILE" | tr -d '\n')
-
-# Prepare the curl request with base64 encoded key
-CURL_DATA="{ \"payload\": { \"name\": \"$ACCOUNT_NAME\", \"serviceAccountKey\": \"$SERVICE_ACCOUNT_KEY_BASE64\", \"project\": \"$PROJECT_ID\" }, \"webhookId\": \"$WEBHOOK_ID\"}"
+# The request body (with the base64 key) goes in a file in the private temp dir and reaches
+# curl as --data-binary @file: the key is never in any process's argv.
+BODY_FILE="$KEY_DIR/body.json"
+base64 < "$KEY_FILE" | tr -d '\n' | jq -Rc --arg n "$ACCOUNT_NAME" --arg p "$PROJECT_ID" --arg w "$WEBHOOK_ID" \
+    '{payload:{name:$n,serviceAccountKey:.,project:$p},webhookId:$w}' > "$BODY_FILE" || die "could not build the request body"
 
 # Retrying the post is safe: the control plane accepts a callback for a webhook
 # that is still WAITING or already FAILED, so a rejected attempt does not consume
 # the webhook and the same WEBHOOK_ID can be reused.
 POST_ATTEMPTS=3
 for ((post_attempt = 1; post_attempt <= POST_ATTEMPTS; post_attempt++)); do
-    CURL_OUTPUT=$(curl -k -s -w $'\n%{http_code}' -X POST "https://$CP_URL/public/v1/link-gcp" -H "accept: */*" -H "Content-Type: application/json; charset=utf-8" -d "$CURL_DATA")
+    CURL_OUTPUT=$(curl --silent --show-error --proto '=https' --tlsv1.2 -w $'\n%{http_code}' -X POST "https://$CP_URL/public/v1/link-gcp" \
+        -H "accept: */*" -H "Content-Type: application/json; charset=utf-8" --data-binary "@$BODY_FILE")
     CURL_RESPONSE=$(echo "$CURL_OUTPUT" | tail -n 1)
     CURL_BODY=$(echo "$CURL_OUTPUT" | sed '$d')
 

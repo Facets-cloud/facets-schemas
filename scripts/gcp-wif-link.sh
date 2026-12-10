@@ -1,16 +1,46 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # Keyless GCP link. No service account keys. The mode comes from the grants file only:
 #  - grants has oidcIssuer (control plane on Kubernetes, e.g. EKS): Workload Identity Federation.
 #    The pool gets an OIDC provider trusting that cluster's service account token issuer, and
 #    facets-<name> trusts only the Kubernetes service accounts in k8sSubjects (the tenant's release pods).
 #  - grants has impersonatorServiceAccount (GCP-hosted control plane): that service account impersonates
 #    facets-<name> (roles/iam.serviceAccountTokenCreator on it); no pool or provider.
-# Usage: bash gcp-wif-link.sh <CP_HOST> '<ACCOUNT_NAME>' <WEBHOOK_ID> --grants grants.json [--project <id>]
+# Usage: bash gcp-wif-link.sh <CP_HOST> '<ACCOUNT_NAME>' <WEBHOOK_ID> --grants grants.json [--project <id>] [--yes]
+# Before changing anything the script shows what it will do and asks for a typed "yes";
+# --yes (or FACETS_ASSUME_YES=1) skips that prompt.
 # Without --project the script asks which project to use, offering the shell's current one as the default.
 set -euo pipefail
 
-usage() { echo "Usage: $0 <CP_HOST> <ACCOUNT_NAME> <WEBHOOK_ID> --grants grants.json [--project <id>]" >&2; exit 1; }
+# --- Shared by the link scripts. Each one is downloaded on its own, so this block is copied, not sourced.
+ASSUME_YES=${FACETS_ASSUME_YES:-0}
+_args=()
+for _a in "$@"; do case "$_a" in -y|--yes) ASSUME_YES=1 ;; *) _args+=("$_a") ;; esac; done
+set -- ${_args[@]+"${_args[@]}"}
 die() { echo "ERROR: $*" >&2; exit 1; }
+check_host() { [[ "$1" =~ ^[A-Za-z0-9.-]+(:[0-9]+)?$ ]] || die "invalid control plane host: $1"; }
+# confirm <cp host> <line>...: show what will change and where the result goes, then require a typed "yes".
+confirm() {
+    local host=$1 reply=""; shift
+    {
+        echo; echo "This will:"; printf '  - %s\n' "$@"
+        echo "  - send the result to the Facets control plane at https://$host"
+        case "${host%:*}" in
+            *.facets.cloud|*.facetsapp.cloud) ;;
+            *) echo; echo "WARNING: $host is not a Facets-hosted control plane (*.facets.cloud, *.facetsapp.cloud)."
+               echo "Continue only if it is your own Facets control plane and you copied this command from it." ;;
+        esac
+        echo
+    } >&2
+    [ "$ASSUME_YES" = 1 ] && return 0
+    printf "Type 'yes' to continue: " >&2
+    # The terminal, not stdin, so this still asks when the script is piped in.
+    if ! read -r reply 2>/dev/null < "${FACETS_PROMPT_IN:-/dev/tty}"; then
+        echo >&2; die "no terminal to confirm on; re-run with --yes to skip the confirmation"
+    fi
+    [ "$reply" = yes ] || { echo "Aborted. Nothing was changed." >&2; exit 1; }
+}
+# --- end of shared block
+usage() { echo "Usage: $0 <CP_HOST> <ACCOUNT_NAME> <WEBHOOK_ID> --grants grants.json [--project <id>] [--yes]" >&2; exit 1; }
 # A just-created service account takes a while to show up in IAM ("does not exist"), so
 # bindings on it are retried for up to a minute before giving up.
 iam_retry() {
@@ -117,6 +147,16 @@ PROJECT_NUMBER=$(gcloud projects describe "$PROJECT_ID" --format='value(projectN
 [[ "$PROJECT_NUMBER" =~ ^[0-9]+$ ]] || die "could not get project number for $PROJECT_ID"
 echo "Project: $PROJECT_ID ($PROJECT_NUMBER)"
 
+if [ "$MODE" = impersonation ]; then
+  TRUST="only the Facets control plane service account $IMPERSONATOR (impersonation)"
+else
+  TRUST="only the Kubernetes service accounts ${SUBJECTS[*]} of the cluster with OIDC issuer $ISSUER (workload identity pool facets-cp-pool)"
+fi
+confirm "$CP_HOST" \
+  "in GCP project $PROJECT_ID: enable ${#APIS[@]} APIs and the IAM APIs, create service account facets-$ACCOUNT_NAME (or reuse it)" \
+  "grant it ${#ROLES[@]} project role(s): ${ROLES[*]-none}" \
+  "let it be used by $TRUST; no keys are created"
+
 # APIs
 if [ "${#APIS[@]}" -gt 0 ]; then
   echo "Enabling ${#APIS[@]} APIs..."
@@ -201,7 +241,7 @@ RESP=$(mktemp); trap 'rm -f "$RESP"' EXIT
 # A rejected callback leaves the link usable, so retry while verification fails.
 for attempt in 1 2 3 4 5 6 7 8 9; do
   # No -f: curl drops the response body on an HTTP error with -f, and that body carries the reason.
-  CODE=$(curl -sS --retry 3 -X POST -H 'Content-Type: application/json' -d "$BODY" -o "$RESP" -w '%{http_code}' "$URL") \
+  CODE=$(printf '%s' "$BODY" | curl -sS --proto "=${CP_SCHEME:-https}" --tlsv1.2 --retry 3 -X POST -H 'Content-Type: application/json' --data-binary @- -o "$RESP" -w '%{http_code}' "$URL") \
     || { echo "ERROR: could not reach the control plane at $CP_HOST" >&2; exit 1; }
   if [[ "$CODE" == 2* || $attempt -eq 9 ]] || ! grep -q "Invalid credentials" "$RESP"; then break; fi
   echo "Waiting for the IAM grant to propagate (attempt $attempt of 9)..."
