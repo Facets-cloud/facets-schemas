@@ -1,8 +1,39 @@
-#!/bin/bash
+#!/usr/bin/env bash
+# Usage: gcp-account-link-reader.sh <CP_URL> <PRINCIPAL_NAME> <WEBHOOK_ID> [--yes]
+# No set -e: each step's status is checked below.
 
-# Check if CP_URL, PRINCIPAL_NAME, and WEBHOOK_ID were provided as arguments
+# --- Shared by the link scripts. Each one is downloaded on its own, so this block is copied, not sourced.
+ASSUME_YES=${FACETS_ASSUME_YES:-0}
+_args=()
+for _a in "$@"; do case "$_a" in -y|--yes) ASSUME_YES=1 ;; *) _args+=("$_a") ;; esac; done
+set -- ${_args[@]+"${_args[@]}"}
+die() { echo "ERROR: $*" >&2; exit 1; }
+check_host() { [[ "$1" =~ ^[A-Za-z0-9.-]+(:[0-9]+)?$ ]] || die "invalid control plane host: $1"; }
+# confirm <cp host> <line>...: show what will change and where the result goes, then require a typed "yes".
+confirm() {
+    local host=$1 reply=""; shift
+    {
+        echo; echo "This will:"; printf '  - %s\n' "$@"
+        echo "  - send the result to the Facets control plane at https://$host"
+        case "${host%:*}" in
+            *.facets.cloud|*.facetsapp.cloud) ;;
+            *) echo; echo "WARNING: $host is not a Facets-hosted control plane (*.facets.cloud, *.facetsapp.cloud)."
+               echo "Continue only if it is your own Facets control plane and you copied this command from it." ;;
+        esac
+        echo
+    } >&2
+    [ "$ASSUME_YES" = 1 ] && return 0
+    printf "Type 'yes' to continue: " >&2
+    # The terminal, not stdin, so this still asks when the script is piped in.
+    if ! read -r reply 2>/dev/null < "${FACETS_PROMPT_IN:-/dev/tty}"; then
+        echo >&2; die "no terminal to confirm on; re-run with --yes to skip the confirmation"
+    fi
+    [ "$reply" = yes ] || { echo "Aborted. Nothing was changed." >&2; exit 1; }
+}
+# --- end of shared block
+
 if [ "$#" -ne 3 ]; then
-    echo "Usage: $0 <CP_URL> <PRINCIPAL_NAME> <WEBHOOK_ID>"
+    echo "Usage: $0 <CP_URL> <PRINCIPAL_NAME> <WEBHOOK_ID> [--yes]"
     exit 1
 fi
 
@@ -10,6 +41,10 @@ CP_URL=$1
 ACCOUNT_NAME="$2"
 PRINCIPAL_NAME="facets-$2"
 WEBHOOK_ID=$3
+check_host "$CP_URL"
+[[ "$ACCOUNT_NAME" =~ ^[A-Za-z0-9_.-]+$ ]] || die "invalid account name: $ACCOUNT_NAME"
+[ -n "$WEBHOOK_ID" ] || die "webhook id is required"
+command -v jq >/dev/null || die "jq not found"
 
 # Fetch all projects in JSON format, excluding sys- projects
 echo "Fetching available projects..."
@@ -30,9 +65,11 @@ fi
 
 # Display projects and prompt for choice
 echo "Please select a project by number:"
+PROJECT_ID=""
 IFS=$'\n' # Ensure we split lines on newlines
+# shellcheck disable=SC2086 # split on the newlines set just above
 select PROJECT_LINE in $PROJECTS; do
-    PROJECT_ID=$(echo $PROJECT_LINE | cut -d":" -f2)
+    PROJECT_ID=$(echo "$PROJECT_LINE" | cut -d":" -f2)
     if [ -n "$PROJECT_ID" ]; then
         echo "You have selected project '$PROJECT_ID'"
         break
@@ -40,6 +77,13 @@ select PROJECT_LINE in $PROJECTS; do
         echo "Invalid selection. Please select a number from the list."
     fi
 done
+[ -n "$PROJECT_ID" ] || die "no project selected"
+IFS=$' \t\n'
+
+confirm "$CP_URL" \
+    "create service account $PRINCIPAL_NAME@$PROJECT_ID.iam.gserviceaccount.com (or reuse it) in GCP project $PROJECT_ID" \
+    "grant it read-only roles on the project: viewer, container.viewer, container.clusterViewer, iam.securityReviewer, secretmanager.viewer (metadata only), cloudasset.viewer, compute.networkViewer, cloudkms.viewer" \
+    "create a key for that service account and send it to Facets (it is not shown here)"
 
 # Set the project context
 gcloud config set project "$PROJECT_ID" &>/dev/null
@@ -82,7 +126,9 @@ READ_ONLY_ROLES=(
     "roles/cloudkms.viewer"
 )
 
-ROLE_ERROR_FILE=$(mktemp /tmp/gcp-role-error.XXXXXX)
+KEY_DIR=$(mktemp -d)
+trap 'rm -rf "$KEY_DIR"' EXIT
+ROLE_ERROR_FILE="$KEY_DIR/role-error"
 
 for role in "${READ_ONLY_ROLES[@]}"; do
     gcloud projects add-iam-policy-binding "$PROJECT_ID" \
@@ -98,15 +144,11 @@ for role in "${READ_ONLY_ROLES[@]}"; do
     fi
 done
 
-rm -f "$ROLE_ERROR_FILE"
-
 echo "Read-only policy bindings attached successfully."
 
 # Generate key for the Service Account.
-KEY_FILE="$(mktemp).json"
-trap 'rm -f "$KEY_FILE"' EXIT
-
-KEY_ERROR_FILE=$(mktemp /tmp/gcp-key-error.XXXXXX)
+KEY_FILE="$KEY_DIR/key.json"
+KEY_ERROR_FILE="$KEY_DIR/key-error"
 gcloud iam service-accounts keys create "$KEY_FILE" --iam-account="$SA_EMAIL" >/dev/null 2>"$KEY_ERROR_FILE"
 
 if [ $? -ne 0 ]; then
@@ -159,18 +201,19 @@ if ! wait_for_key_to_become_usable; then
     exit 1
 fi
 
-# Base64 encode the service account key JSON
-SERVICE_ACCOUNT_KEY_BASE64=$(base64 < "$KEY_FILE" | tr -d '\n')
-
-# Prepare the curl request with base64 encoded key
-CURL_DATA="{ \"payload\": { \"name\": \"$ACCOUNT_NAME\", \"serviceAccountKey\": \"$SERVICE_ACCOUNT_KEY_BASE64\", \"project\": \"$PROJECT_ID\" }, \"webhookId\": \"$WEBHOOK_ID\"}"
+# The request body (with the base64 key) goes in a file in the private temp dir and reaches
+# curl as --data-binary @file: the key is never in any process's argv.
+BODY_FILE="$KEY_DIR/body.json"
+base64 < "$KEY_FILE" | tr -d '\n' | jq -Rc --arg n "$ACCOUNT_NAME" --arg p "$PROJECT_ID" --arg w "$WEBHOOK_ID" \
+    '{payload:{name:$n,serviceAccountKey:.,project:$p},webhookId:$w}' > "$BODY_FILE" || die "could not build the request body"
 
 # Retrying the post is safe: the control plane accepts a callback for a webhook
 # that is still WAITING or already FAILED, so a rejected attempt does not consume
 # the webhook and the same WEBHOOK_ID can be reused.
 POST_ATTEMPTS=3
 for ((post_attempt = 1; post_attempt <= POST_ATTEMPTS; post_attempt++)); do
-    CURL_OUTPUT=$(curl -k -s -w $'\n%{http_code}' -X POST "https://$CP_URL/public/v1/link-gcp" -H "accept: */*" -H "Content-Type: application/json; charset=utf-8" -d "$CURL_DATA")
+    CURL_OUTPUT=$(curl --silent --show-error --proto '=https' --tlsv1.2 -w $'\n%{http_code}' -X POST "https://$CP_URL/public/v1/link-gcp" \
+        -H "accept: */*" -H "Content-Type: application/json; charset=utf-8" --data-binary "@$BODY_FILE")
     CURL_RESPONSE=$(echo "$CURL_OUTPUT" | tail -n 1)
     CURL_BODY=$(echo "$CURL_OUTPUT" | sed '$d')
 
