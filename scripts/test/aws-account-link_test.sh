@@ -94,7 +94,8 @@ ECR="$(dirname "$S")/aws-ecr-policy.json"
 run cp.example acme hook1 111122223333 --policy "$ECR"; rc=$?
 [ $rc = 0 ] && echo "ok   aws-ecr-policy.json accepted" || { echo "FAIL aws-ecr-policy.json rc=$rc"; fail=1; }
 ok "iam put-role-policy --role-name acme --policy-name acme-Policy --policy-document file://$ECR" "aws-ecr-policy.json attached"
-[ "$(jq -r '[.Statement[].Action[] | select(startswith("ecr:") | not)] | length' "$ECR")" = 0 ] && echo "ok   aws-ecr-policy.json grants ECR actions only" || { echo "FAIL aws-ecr-policy.json grants a non-ECR action"; fail=1; }
+[ "$(jq -c '[.Statement[].Action[] | select(startswith("ecr:") | not)]' "$ECR")" = '["iam:GetRole","iam:UpdateAssumeRolePolicy"]' ] && echo "ok   aws-ecr-policy.json: ECR plus reading and updating its own trust" || { echo "FAIL aws-ecr-policy.json grants an unexpected action"; fail=1; }
+[ "$(jq -r '.Statement[] | select(.Action[0] | startswith("iam:")) | .Condition.StringEquals["aws:ResourceTag/facets-setup-link"]' "$ECR")" = '${aws:PrincipalTag/facets-setup-link}' ] && echo "ok   aws-ecr-policy.json: trust edits limited to the role itself" || { echo "FAIL aws-ecr-policy.json: IAM actions not limited to the role itself"; fail=1; }
 
 # The original 4-argument flow keeps its usage line and still rejects a wrong argument count.
 run a b c; rc=$?

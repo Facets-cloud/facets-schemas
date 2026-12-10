@@ -13,8 +13,6 @@
           "ecr:PutImageTagMutability",
           "ecr:GetLifecyclePolicy",
           "ecr:PutLifecyclePolicy",
-          "ecr:GetRepositoryPolicy",
-          "ecr:SetRepositoryPolicy",
           "ecr:InitiateLayerUpload",
           "ecr:UploadLayerPart",
           "ecr:CompleteLayerUpload",
@@ -22,6 +20,19 @@
         ],
         "Effect": "Allow",
         "Resource": "*"
+      },
+      {
+        "Action": [
+          "iam:GetRole",
+          "iam:UpdateAssumeRolePolicy"
+        ],
+        "Effect": "Allow",
+        "Resource": "arn:aws:iam::*:role/*",
+        "Condition": {
+          "StringEquals": {
+            "aws:ResourceTag/facets-setup-link": "${aws:PrincipalTag/facets-setup-link}"
+          }
+        }
       }
     ]
   }
