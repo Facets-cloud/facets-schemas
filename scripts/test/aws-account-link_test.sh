@@ -89,11 +89,19 @@ for bad in "--trusted-role arn:aws:iam::999999999999:role/x" "--trusted-role arn
   [ $rc != 0 ] && ! grep -q '^aws iam' "$LOG" && ! grep -q '^curl' "$LOG" && echo "ok   bad trusted role refused before any change: $bad" || { echo "FAIL bad trusted role: $bad"; fail=1; }
 done
 
-# The hosted container-registry policy passes the script's own check and is attached as is.
+# Menu choice 3 downloads the container-registry policy, tags the role so the policy's
+# trust-edit statement matches only itself, and reports the scope; choice 1 does neither.
 ECR="$(dirname "$S")/aws-ecr-policy.json"
-run cp.example acme hook1 111122223333 --policy "$ECR"; rc=$?
-[ $rc = 0 ] && echo "ok   aws-ecr-policy.json accepted" || { echo "FAIL aws-ecr-policy.json rc=$rc"; fail=1; }
-ok "iam put-role-policy --role-name acme --policy-name acme-Policy --policy-document file://$ECR" "aws-ecr-policy.json attached"
+pick() { LOG="$T/log"; : > "$LOG"; echo "$1" | bash "$S" cp.example acme hook1 111122223333 >"$T/out" 2>&1; }
+pick 3; rc=$?
+[ $rc = 0 ] && echo "ok   choice 3 exit 0" || { echo "FAIL choice 3 exit $rc"; cat "$T/out"; fail=1; }
+ok "curl -s https://facets-cloud.github.io/facets-schemas/scripts/aws-ecr-policy.json" "choice 3 downloads aws-ecr-policy.json"
+ok "--tags Key=facets-setup-link,Value=hook1" "choice 3 tags the role"
+ok '"name": "acme", "accessScope": "CONTAINER_REGISTRY" }' "choice 3 reports the container-registry scope"
+pick 1
+ok "curl -s https://facets-cloud.github.io/facets-schemas/scripts/aws-policy.json" "choice 1 downloads aws-policy.json"
+no "--tags" "choice 1 adds no tag"
+no "accessScope" "choice 1 reports no scope"
 [ "$(jq -c '[.Statement[].Action[] | select(startswith("ecr:") | not)]' "$ECR")" = '["iam:GetRole","iam:UpdateAssumeRolePolicy"]' ] && echo "ok   aws-ecr-policy.json: ECR plus reading and updating its own trust" || { echo "FAIL aws-ecr-policy.json grants an unexpected action"; fail=1; }
 [ "$(jq -r '.Statement[] | select(.Action[0] | startswith("iam:")) | .Condition.StringEquals["aws:ResourceTag/facets-setup-link"]' "$ECR")" = '${aws:PrincipalTag/facets-setup-link}' ] && echo "ok   aws-ecr-policy.json: trust edits limited to the role itself" || { echo "FAIL aws-ecr-policy.json: IAM actions not limited to the role itself"; fail=1; }
 
