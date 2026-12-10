@@ -90,6 +90,7 @@ ACCOUNT_ID=$4
 echo "Select access mode:"
 echo "  1) Write access (default) - Use this to provision environments in AWS using Facets"
 echo "  2) Read-only access - Use this to discover Facets blueprint from existing setup"
+echo "  3) Container registry access - Use this to link an ECR registry (ECR permissions only)"
 read -p "Enter choice [1]: " ACCESS_MODE
 
 # Default to write mode if empty
@@ -119,15 +120,23 @@ if [ "$ACCESS_MODE" = "2" ]; then
 
     rm -f "$TEMP_SCRIPT"
     exit $EXIT_CODE
-elif [ "$ACCESS_MODE" != "1" ]; then
-    echo "Invalid choice. Defaulting to write access mode."
+elif [ "$ACCESS_MODE" = "3" ]; then
+    echo ""
+    echo "Container registry access mode selected. Continuing with ECR permissions only..."
+    echo ""
+    POLICY_URL="https://facets-cloud.github.io/facets-schemas/scripts/aws-ecr-policy.json"
+    # The policy lets the role update only the trust policy of a role carrying this tag, itself
+    ROLE_TAGS="--tags Key=facets-setup-link,Value=$WEBHOOK_ID"
+    SCOPE_FIELD=', "accessScope": "CONTAINER_REGISTRY"'
+else
+    if [ "$ACCESS_MODE" != "1" ]; then
+        echo "Invalid choice. Defaulting to write access mode."
+    fi
+    echo ""
+    echo "Write access mode selected. Continuing with full permissions..."
+    echo ""
+    POLICY_URL="https://facets-cloud.github.io/facets-schemas/scripts/aws-policy.json"
 fi
-
-echo ""
-echo "Write access mode selected. Continuing with full permissions..."
-echo ""
-
-POLICY_URL="https://facets-cloud.github.io/facets-schemas/scripts/aws-policy.json"
 
 EXTERNAL_ID=$(uuidgen)
 echo "Generated External ID: $EXTERNAL_ID"
@@ -140,7 +149,7 @@ fi
 
 TRUST_POLICY="{\"Version\": \"2012-10-17\", \"Statement\": [{\"Effect\": \"Allow\", \"Principal\": {\"AWS\": \"arn:aws:iam::$ACCOUNT_ID:root\"}, \"Action\": \"sts:AssumeRole\", \"Condition\": {\"StringEquals\": {\"sts:ExternalId\": \"$EXTERNAL_ID\"}}}]}"
 
-CREATE_ROLE_OUTPUT=$(aws iam create-role --role-name "$ROLE_NAME" --assume-role-policy-document "$TRUST_POLICY" --description "Role created from external policy JSON")
+CREATE_ROLE_OUTPUT=$(aws iam create-role --role-name "$ROLE_NAME" --assume-role-policy-document "$TRUST_POLICY" --description "Role created from external policy JSON" $ROLE_TAGS)
 if [ $? -ne 0 ]; then
     echo "Failed to create IAM role. Ensure you have the necessary permissions."
     exit 1
@@ -175,6 +184,6 @@ echo "Sleeping 10 seconds"
 sleep 10
 
 # Post data using curl
-curl -k -X POST "https://${CP_URL}/public/v1/link-aws" -H "accept: */*" -H "Content-Type: application/json; charset=utf-8" -d "{ \"payload\":{ \"externalId\": \"$EXTERNAL_ID\", \"iamRole\": \"$ROLE_ARN\", \"name\": \"$ROLE_NAME\" }, \"webhookId\": \"$WEBHOOK_ID\"}"
+curl -k -X POST "https://${CP_URL}/public/v1/link-aws" -H "accept: */*" -H "Content-Type: application/json; charset=utf-8" -d "{ \"payload\":{ \"externalId\": \"$EXTERNAL_ID\", \"iamRole\": \"$ROLE_ARN\", \"name\": \"$ROLE_NAME\"$SCOPE_FIELD }, \"webhookId\": \"$WEBHOOK_ID\"}"
 
 echo "Data posted successfully to ${CP_URL}."
