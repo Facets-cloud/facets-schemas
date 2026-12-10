@@ -2,6 +2,7 @@
 # Stub test for the setup-link path of aws-account-link.sh (--policy). Stub aws, curl and
 # sleep log their argv to $LOG; nothing reaches AWS or the network.
 S="$(cd "$(dirname "$0")/.." && pwd)/aws-account-link.sh"
+ECRP="$(dirname "$S")/aws-ecr-policy.json"
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 mkdir -p "$T/bin"
 cat > "$T/bin/aws" <<'STUB'
@@ -16,9 +17,11 @@ esac
 STUB
 cat > "$T/bin/curl" <<'STUB'
 #!/usr/bin/env bash
-echo "curl $*" >> "$LOG"
-case "$*" in *aws-ecr-policy.json) cat "$ECR_POLICY"; exit 0 ;; esac
-out=""; prev=""; failflag=""; for a in "$@"; do [ "$prev" = "-o" ] && out=$a; case "$a" in -f|-fsS|-fsSL|-fs) failflag=1;; esac; prev=$a; done
+# The body comes on stdin (--data-binary @-); it is logged after "<<<" so argv and body can be told apart.
+body=""; case " $* " in *" @- "*) body=$(cat) ;; esac
+echo "curl $* <<< $body" >> "$LOG"
+case "$*" in *aws-ecr-policy.json) [ -n "${CURL_FAIL:-}" ] && exit 22; cat "$ECR_POLICY"; exit 0 ;; esac
+out=""; prev=""; failflag=""; for a in "$@"; do [ "$prev" = "-o" ] && out=$a; case "$a" in -f|-fsS|-fsSL|-fs|--fail) failflag=1;; esac; prev=$a; done
 # Like real curl: with -f an HTTP error drops the body and exits 22; without -f the
 # body is written and -w '%{http_code}' prints the status.
 if [ -n "${CURL_FAIL:-}" ]; then
@@ -35,7 +38,7 @@ echo '{"Version":"2012-10-17"}' > "$T/bad-policy.json"
 fail=0
 ok() { grep -qF -- "$1" "$LOG" && echo "ok   $2" || { echo "FAIL $2"; fail=1; }; }
 no() { grep -qF -- "$1" "$LOG" && { echo "FAIL $2"; fail=1; } || echo "ok   $2"; }
-run() { LOG="$T/log"; : > "$LOG"; export LOG PATH="$T/bin:$PATH" CP_SCHEME=http ATTACHED="$T/attached.json" ECR_POLICY="$(dirname "$S")/aws-ecr-policy.json"; bash "$S" "$@" >"$T/out" 2>&1; }
+run() { LOG="$T/log"; : > "$LOG"; export LOG PATH="$T/bin:$PATH" CP_SCHEME=http ATTACHED="$T/attached.json" ECR_POLICY="$ECRP" FACETS_ASSUME_YES="${YES-1}"; bash "$S" "$@" <"${STDIN:-/dev/null}" >"$T/out" 2>&1; }
 
 run cp.example:8080 acme hook1 111122223333 --policy "$T/policy.json"; rc=$?
 [ $rc = 0 ] && echo "ok   new role exit 0" || { echo "FAIL new role exit $rc"; cat "$T/out"; fail=1; }
@@ -91,26 +94,72 @@ for bad in "--trusted-role arn:aws:iam::999999999999:role/x" "--trusted-role arn
   [ $rc != 0 ] && ! grep -q '^aws iam' "$LOG" && ! grep -q '^curl' "$LOG" && echo "ok   bad trusted role refused before any change: $bad" || { echo "FAIL bad trusted role: $bad"; fail=1; }
 done
 
-# Menu choice 3 downloads the container-registry policy, points its trust-edit statement at
-# the created role, and reports the scope; choice 1 does neither.
-ECR="$(dirname "$S")/aws-ecr-policy.json"
-pick() { LOG="$T/log"; : > "$LOG"; echo "$1" | bash "$S" cp.example acme hook1 111122223333 >"$T/out" 2>&1; }
-pick 3; rc=$?
+# The original 4-argument flow keeps its usage line and still rejects a wrong argument count.
+run a b c; rc=$?
+[ $rc = 1 ] && grep -q "Usage: .*<ACCOUNT_ID> \[--policy" "$T/out" && echo "ok   legacy arg count unchanged" || { echo "FAIL legacy usage rc=$rc"; fail=1; }
+
+# Confirmation gate. Every case above ran with FACETS_ASSUME_YES=1; these answer the prompt
+# through FACETS_PROMPT_IN (the terminal stand-in) instead.
+echo 1 > "$T/mode1"; echo no > "$T/no"; echo yes > "$T/yes"
+argv_has() { grep '^curl' "$LOG" | sed 's/ <<< .*//' | grep -qF -- "$1"; }
+
+# The spoof from the review: a foreign "Facets" account and host. Shown, then aborted on "no".
+YES=0 STDIN="$T/mode1" FACETS_PROMPT_IN="$T/no" run evil-cp.attacker.example my-role 64b0c0ffee 999999999999; rc=$?
+[ $rc != 0 ] && grep -q "Aborted. Nothing was changed." "$T/out" && echo "ok   spoof: aborted without yes" || { echo "FAIL spoof abort rc=$rc"; cat "$T/out"; fail=1; }
+grep -q "AWS account 999999999999" "$T/out" && grep -q "https://evil-cp.attacker.example" "$T/out" && grep -q "WARNING: evil-cp.attacker.example is not a Facets-hosted" "$T/out" \
+  && echo "ok   spoof: summary shows trusted account, host and warning" || { echo "FAIL spoof summary"; cat "$T/out"; fail=1; }
+grep -q "admin-level, includes iam:\*" "$T/out" && echo "ok   spoof: summary names the permissions" || { echo "FAIL permission summary"; fail=1; }
+no "iam create-role" "spoof: no role created"
+grep -q '^curl' "$LOG" && { echo "FAIL spoof: curl called"; fail=1; } || echo "ok   spoof: no callback"
+
+# No terminal to ask on: refuse, never assume yes.
+YES=0 STDIN="$T/mode1" FACETS_PROMPT_IN=/nonexistent run cp.console.facets.cloud acme hook1 111122223333; rc=$?
+[ $rc != 0 ] && grep -q "no terminal to confirm on" "$T/out" && ! grep -q '^aws iam create-role' "$LOG" && echo "ok   no terminal: refused" || { echo "FAIL no terminal rc=$rc"; fail=1; }
+
+# Typed yes on a Facets host: no warning, legacy flow proceeds as before.
+YES=0 STDIN="$T/mode1" FACETS_PROMPT_IN="$T/yes" run acme.console.facets.cloud acme hook1 111122223333; rc=$?
+[ $rc = 0 ] && echo "ok   legacy: proceeds after yes" || { echo "FAIL legacy yes rc=$rc"; cat "$T/out"; fail=1; }
+grep -q WARNING "$T/out" && { echo "FAIL facets host warned"; fail=1; } || echo "ok   legacy: no warning for *.console.facets.cloud"
+
+# --yes (anywhere in the arguments) skips the prompt; spoof host still warned about.
+YES=0 STDIN="$T/mode1" run evil-cp.attacker.example my-role 64b0c0ffee 999999999999 --yes; rc=$?
+[ $rc = 0 ] && grep -q WARNING "$T/out" && echo "ok   --yes: proceeds, still warns" || { echo "FAIL --yes rc=$rc"; cat "$T/out"; fail=1; }
+ok "iam create-role --role-name my-role" "--yes: role created"
+ok "iam put-role-policy --role-name my-role --policy-name my-role-Policy --policy-document file://" "--yes: embedded policy attached"
+no "aws-policy.json" "legacy: policy not downloaded"
+ok "https://evil-cp.attacker.example/public/v1/link-aws" "legacy: callback over https"
+no " -k " "legacy: no curl -k"
+ok "--proto =https --tlsv1.2" "legacy: https only, TLS 1.2+"
+argv_has "externalId" && { echo "FAIL legacy: body in curl argv"; fail=1; } || echo "ok   legacy: body not in curl argv"
+grep '^curl' "$LOG" | grep -qE '<<< \{"payload":\{"externalId":"[0-9A-Fa-f-]{36}","iamRole":"arn:aws:iam::444455556666:role/acme","name":"my-role"\},"webhookId":"64b0c0ffee"\}' \
+  && echo "ok   legacy: exact callback body on stdin" || { echo "FAIL legacy body"; grep '^curl' "$LOG"; fail=1; }
+
+# Menu choice 3 downloads the container-registry policy over verified TLS, points its
+# trust-edit statement at the created role, and reports the scope; choice 1 does neither.
+ECR="$ECRP"
+echo 3 > "$T/mode3"
+STDIN="$T/mode3" run acme.console.facets.cloud acme hook1 111122223333; rc=$?
 [ $rc = 0 ] && echo "ok   choice 3 exit 0" || { echo "FAIL choice 3 exit $rc"; cat "$T/out"; fail=1; }
-ok "curl -s https://facets-cloud.github.io/facets-schemas/scripts/aws-ecr-policy.json" "choice 3 downloads aws-ecr-policy.json"
+ok "--proto =https --tlsv1.2 https://facets-cloud.github.io/facets-schemas/scripts/aws-ecr-policy.json" "choice 3 downloads aws-ecr-policy.json over verified TLS"
 no "--tags" "choice 3 adds no tag"
 [ "$(jq -r '.Statement[] | select(.Sid == "SelfTrust") | .Resource' "$T/attached.json")" = arn:aws:iam::444455556666:role/acme ] && ! grep -q __ROLE_ARN__ "$T/attached.json" && echo "ok   choice 3 attaches SelfTrust on the created role" || { echo "FAIL SelfTrust resource"; cat "$T/attached.json"; fail=1; }
-ok '"name": "acme", "accessScope": "CONTAINER_REGISTRY" }' "choice 3 reports the container-registry scope"
-export SCOPE_FIELD=', "accessScope": "FULL"'; pick 1; unset SCOPE_FIELD
-ok "curl -s https://facets-cloud.github.io/facets-schemas/scripts/aws-policy.json" "choice 1 downloads aws-policy.json"
-no "--tags" "choice 1 adds no tag"
-no "accessScope" "choice 1 reports no scope, even with SCOPE_FIELD in the shell"
+grep '^curl' "$LOG" | grep -qF '"name":"acme","accessScope":"CONTAINER_REGISTRY"}' && echo "ok   choice 3 reports the container-registry scope" || { echo "FAIL choice 3 scope"; grep '^curl' "$LOG"; fail=1; }
+grep -q "ECR only" "$T/out" && echo "ok   choice 3 summary names ECR-only permissions" || { echo "FAIL choice 3 summary"; fail=1; }
+YES=0 STDIN="$T/mode3" FACETS_PROMPT_IN="$T/no" run evil-cp.attacker.example my-role 64b0c0ffee 999999999999; rc=$?
+[ $rc != 0 ] && ! grep -q '^aws iam' "$LOG" && echo "ok   choice 3 aborts on no before any change" || { echo "FAIL choice 3 abort rc=$rc"; fail=1; }
+CURL_FAIL=1 STDIN="$T/mode3" run acme.console.facets.cloud acme hook1 111122223333; rc=$?
+[ $rc != 0 ] && ! grep -q '^aws iam' "$LOG" && echo "ok   choice 3 policy download failure: nothing changed" || { echo "FAIL choice 3 download failure rc=$rc"; fail=1; }
+export SCOPE_FIELD=', "accessScope": "FULL"' SCOPE=CONTAINER_REGISTRY; STDIN="$T/mode1" run acme.console.facets.cloud acme hook1 111122223333; unset SCOPE_FIELD SCOPE
+no "aws-ecr-policy.json" "choice 1 does not download the registry policy"
+no "accessScope" "choice 1 reports no scope, even with SCOPE/SCOPE_FIELD in the shell"
 [ "$(jq -c '[.Statement[] | select(.Sid == "SelfTrust") | .Resource, .Action]' "$ECR")" = '["__ROLE_ARN__",["iam:GetRole","iam:UpdateAssumeRolePolicy"]]' ] && echo "ok   aws-ecr-policy.json: SelfTrust reads and updates only the role's own trust" || { echo "FAIL aws-ecr-policy.json SelfTrust"; fail=1; }
 [ "$(jq -c '[.Statement[] | select(.Resource != "arn:aws:ecr:*:*:repository/facets/*") | .Action[] | select(test("Put|Create|Upload"))]' "$ECR")" = '[]' ] && echo "ok   aws-ecr-policy.json: writes only to facets/ repositories" || { echo "FAIL aws-ecr-policy.json writes outside facets/"; fail=1; }
 [ "$(jq -c '[.Statement[].Action[] | select(startswith("ecr:") | not)]' "$ECR")" = '["iam:GetRole","iam:UpdateAssumeRolePolicy"]' ] && echo "ok   aws-ecr-policy.json: no other non-ECR action" || { echo "FAIL aws-ecr-policy.json grants an unexpected action"; fail=1; }
 
-# The original 4-argument flow keeps its usage line and still rejects a wrong argument count.
-run a b c; rc=$?
-[ $rc = 1 ] && grep -q "Usage: .*<ACCOUNT_ID> \[--policy" "$T/out" && echo "ok   legacy arg count unchanged" || { echo "FAIL legacy usage rc=$rc"; fail=1; }
+# Legacy flow now takes --trusted-role too; it lands in the trust policy.
+STDIN="$T/mode1" run acme.console.facets.cloud acme hook1 111122223333 --trusted-role "$R1"; rc=$?
+grep '^aws iam create-role' "$LOG" | grep -qF "\"aws:PrincipalArn\":[\"$R1\"]" && echo "ok   legacy: --trusted-role narrows trust" || { echo "FAIL legacy trusted role rc=$rc"; cat "$T/out"; fail=1; }
+STDIN="$T/mode1" run acme.console.facets.cloud acme hook1 999999999999x; rc=$?
+[ $rc != 0 ] && ! grep -q '^aws iam' "$LOG" && echo "ok   legacy: bad account id refused" || { echo "FAIL legacy account id"; fail=1; }
 
 exit $fail
