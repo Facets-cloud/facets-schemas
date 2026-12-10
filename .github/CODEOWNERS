@@ -1,0 +1,5 @@
+# Default owners (schemas, intents, docs).
+* @vishnukv-facets @rr0hit @ishaankalra
+
+# Files served to customers (curl ... | bash): review by security owners. Last match wins.
+/scripts/ @vishnukv-facets @rr0hit @pramodh-ayyappan
