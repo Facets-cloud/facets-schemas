@@ -89,6 +89,13 @@ for bad in "--trusted-role arn:aws:iam::999999999999:role/x" "--trusted-role arn
   [ $rc != 0 ] && ! grep -q '^aws iam' "$LOG" && ! grep -q '^curl' "$LOG" && echo "ok   bad trusted role refused before any change: $bad" || { echo "FAIL bad trusted role: $bad"; fail=1; }
 done
 
+# The hosted container-registry policy passes the script's own check and is attached as is.
+ECR="$(dirname "$S")/aws-ecr-policy.json"
+run cp.example acme hook1 111122223333 --policy "$ECR"; rc=$?
+[ $rc = 0 ] && echo "ok   aws-ecr-policy.json accepted" || { echo "FAIL aws-ecr-policy.json rc=$rc"; fail=1; }
+ok "iam put-role-policy --role-name acme --policy-name acme-Policy --policy-document file://$ECR" "aws-ecr-policy.json attached"
+[ "$(jq -r '[.Statement[].Action[] | select(startswith("ecr:") | not)] | length' "$ECR")" = 0 ] && echo "ok   aws-ecr-policy.json grants ECR actions only" || { echo "FAIL aws-ecr-policy.json grants a non-ECR action"; fail=1; }
+
 # The original 4-argument flow keeps its usage line and still rejects a wrong argument count.
 run a b c; rc=$?
 [ $rc = 1 ] && grep -q "Usage: .*<ACCOUNT_ID> \[--policy" "$T/out" && echo "ok   legacy arg count unchanged" || { echo "FAIL legacy usage rc=$rc"; fail=1; }
