@@ -96,6 +96,8 @@ read -p "Enter choice [1]: " ACCESS_MODE
 # Default to write mode if empty
 ACCESS_MODE=${ACCESS_MODE:-1}
 
+SCOPE_FIELD=""
+
 # If read-only mode is selected, download and execute the reader script
 if [ "$ACCESS_MODE" = "2" ]; then
     echo ""
@@ -125,8 +127,6 @@ elif [ "$ACCESS_MODE" = "3" ]; then
     echo "Container registry access mode selected. Continuing with ECR permissions only..."
     echo ""
     POLICY_URL="https://facets-cloud.github.io/facets-schemas/scripts/aws-ecr-policy.json"
-    # The policy lets the role update only the trust policy of a role carrying this tag, itself
-    ROLE_TAGS="--tags Key=facets-setup-link,Value=$WEBHOOK_ID"
     SCOPE_FIELD=', "accessScope": "CONTAINER_REGISTRY"'
 else
     if [ "$ACCESS_MODE" != "1" ]; then
@@ -149,7 +149,7 @@ fi
 
 TRUST_POLICY="{\"Version\": \"2012-10-17\", \"Statement\": [{\"Effect\": \"Allow\", \"Principal\": {\"AWS\": \"arn:aws:iam::$ACCOUNT_ID:root\"}, \"Action\": \"sts:AssumeRole\", \"Condition\": {\"StringEquals\": {\"sts:ExternalId\": \"$EXTERNAL_ID\"}}}]}"
 
-CREATE_ROLE_OUTPUT=$(aws iam create-role --role-name "$ROLE_NAME" --assume-role-policy-document "$TRUST_POLICY" --description "Role created from external policy JSON" $ROLE_TAGS)
+CREATE_ROLE_OUTPUT=$(aws iam create-role --role-name "$ROLE_NAME" --assume-role-policy-document "$TRUST_POLICY" --description "Role created from external policy JSON")
 if [ $? -ne 0 ]; then
     echo "Failed to create IAM role. Ensure you have the necessary permissions."
     exit 1
@@ -157,6 +157,12 @@ fi
 
 ROLE_ARN=$(echo "$CREATE_ROLE_OUTPUT" | jq -r .Role.Arn)
 echo "Role created successfully: $ROLE_ARN"
+
+if [ "$ACCESS_MODE" = "3" ]; then
+    POLICY_JSON=$(echo "$POLICY_JSON" | jq -e --arg arn "$ROLE_ARN" \
+        '(.Statement[] | select(.Sid == "SelfTrust") | .Resource) = $arn') || {
+        echo "Failed to prepare the container registry policy."; exit 1; }
+fi
 
 # Save the policy to a temporary file
 POLICY_FILE=$(mktemp)
