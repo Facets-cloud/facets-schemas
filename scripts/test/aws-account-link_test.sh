@@ -11,11 +11,13 @@ case "$*" in
   "iam get-role"*) [ -n "${EXISTS:-}" ] && echo '{"Role":{"Arn":"arn:aws:iam::444455556666:role/acme"}}' && exit 0; exit 254 ;;
   "iam list-role-tags"*) echo "{\"Tags\":[{\"Key\":\"facets-setup-link\",\"Value\":\"${OWNER:-}\"}]}" ;;
   "iam create-role"*) echo '{"Role":{"Arn":"arn:aws:iam::444455556666:role/acme"}}' ;;
+  "iam put-role-policy"*) f="${@: -1}"; cp "${f#file://}" "$ATTACHED" ;;
 esac
 STUB
 cat > "$T/bin/curl" <<'STUB'
 #!/usr/bin/env bash
 echo "curl $*" >> "$LOG"
+case "$*" in *aws-ecr-policy.json) cat "$ECR_POLICY"; exit 0 ;; esac
 out=""; prev=""; failflag=""; for a in "$@"; do [ "$prev" = "-o" ] && out=$a; case "$a" in -f|-fsS|-fsSL|-fs) failflag=1;; esac; prev=$a; done
 # Like real curl: with -f an HTTP error drops the body and exits 22; without -f the
 # body is written and -w '%{http_code}' prints the status.
@@ -33,7 +35,7 @@ echo '{"Version":"2012-10-17"}' > "$T/bad-policy.json"
 fail=0
 ok() { grep -qF -- "$1" "$LOG" && echo "ok   $2" || { echo "FAIL $2"; fail=1; }; }
 no() { grep -qF -- "$1" "$LOG" && { echo "FAIL $2"; fail=1; } || echo "ok   $2"; }
-run() { LOG="$T/log"; : > "$LOG"; export LOG PATH="$T/bin:$PATH" CP_SCHEME=http; bash "$S" "$@" >"$T/out" 2>&1; }
+run() { LOG="$T/log"; : > "$LOG"; export LOG PATH="$T/bin:$PATH" CP_SCHEME=http ATTACHED="$T/attached.json" ECR_POLICY="$(dirname "$S")/aws-ecr-policy.json"; bash "$S" "$@" >"$T/out" 2>&1; }
 
 run cp.example:8080 acme hook1 111122223333 --policy "$T/policy.json"; rc=$?
 [ $rc = 0 ] && echo "ok   new role exit 0" || { echo "FAIL new role exit $rc"; cat "$T/out"; fail=1; }
@@ -89,21 +91,23 @@ for bad in "--trusted-role arn:aws:iam::999999999999:role/x" "--trusted-role arn
   [ $rc != 0 ] && ! grep -q '^aws iam' "$LOG" && ! grep -q '^curl' "$LOG" && echo "ok   bad trusted role refused before any change: $bad" || { echo "FAIL bad trusted role: $bad"; fail=1; }
 done
 
-# Menu choice 3 downloads the container-registry policy, tags the role so the policy's
-# trust-edit statement matches only itself, and reports the scope; choice 1 does neither.
+# Menu choice 3 downloads the container-registry policy, points its trust-edit statement at
+# the created role, and reports the scope; choice 1 does neither.
 ECR="$(dirname "$S")/aws-ecr-policy.json"
 pick() { LOG="$T/log"; : > "$LOG"; echo "$1" | bash "$S" cp.example acme hook1 111122223333 >"$T/out" 2>&1; }
 pick 3; rc=$?
 [ $rc = 0 ] && echo "ok   choice 3 exit 0" || { echo "FAIL choice 3 exit $rc"; cat "$T/out"; fail=1; }
 ok "curl -s https://facets-cloud.github.io/facets-schemas/scripts/aws-ecr-policy.json" "choice 3 downloads aws-ecr-policy.json"
-ok "--tags Key=facets-setup-link,Value=hook1" "choice 3 tags the role"
+no "--tags" "choice 3 adds no tag"
+[ "$(jq -r '.Statement[] | select(.Sid == "SelfTrust") | .Resource' "$T/attached.json")" = arn:aws:iam::444455556666:role/acme ] && ! grep -q __ROLE_ARN__ "$T/attached.json" && echo "ok   choice 3 attaches SelfTrust on the created role" || { echo "FAIL SelfTrust resource"; cat "$T/attached.json"; fail=1; }
 ok '"name": "acme", "accessScope": "CONTAINER_REGISTRY" }' "choice 3 reports the container-registry scope"
-pick 1
+export SCOPE_FIELD=', "accessScope": "FULL"'; pick 1; unset SCOPE_FIELD
 ok "curl -s https://facets-cloud.github.io/facets-schemas/scripts/aws-policy.json" "choice 1 downloads aws-policy.json"
 no "--tags" "choice 1 adds no tag"
-no "accessScope" "choice 1 reports no scope"
-[ "$(jq -c '[.Statement[].Action[] | select(startswith("ecr:") | not)]' "$ECR")" = '["iam:GetRole","iam:UpdateAssumeRolePolicy"]' ] && echo "ok   aws-ecr-policy.json: ECR plus reading and updating its own trust" || { echo "FAIL aws-ecr-policy.json grants an unexpected action"; fail=1; }
-[ "$(jq -r '.Statement[] | select(.Action[0] | startswith("iam:")) | .Condition.StringEquals["aws:ResourceTag/facets-setup-link"]' "$ECR")" = '${aws:PrincipalTag/facets-setup-link}' ] && echo "ok   aws-ecr-policy.json: trust edits limited to the role itself" || { echo "FAIL aws-ecr-policy.json: IAM actions not limited to the role itself"; fail=1; }
+no "accessScope" "choice 1 reports no scope, even with SCOPE_FIELD in the shell"
+[ "$(jq -c '[.Statement[] | select(.Sid == "SelfTrust") | .Resource, .Action]' "$ECR")" = '["__ROLE_ARN__",["iam:GetRole","iam:UpdateAssumeRolePolicy"]]' ] && echo "ok   aws-ecr-policy.json: SelfTrust reads and updates only the role's own trust" || { echo "FAIL aws-ecr-policy.json SelfTrust"; fail=1; }
+[ "$(jq -c '[.Statement[] | select(.Resource != "arn:aws:ecr:*:*:repository/facets/*") | .Action[] | select(test("Put|Create|Upload"))]' "$ECR")" = '[]' ] && echo "ok   aws-ecr-policy.json: writes only to facets/ repositories" || { echo "FAIL aws-ecr-policy.json writes outside facets/"; fail=1; }
+[ "$(jq -c '[.Statement[].Action[] | select(startswith("ecr:") | not)]' "$ECR")" = '["iam:GetRole","iam:UpdateAssumeRolePolicy"]' ] && echo "ok   aws-ecr-policy.json: no other non-ECR action" || { echo "FAIL aws-ecr-policy.json grants an unexpected action"; fail=1; }
 
 # The original 4-argument flow keeps its usage line and still rejects a wrong argument count.
 run a b c; rc=$?

@@ -6,12 +6,19 @@
           "ecr:GetAuthorizationToken",
           "ecr:DescribeRepositories",
           "ecr:DescribeImages",
+          "ecr:ListImages",
           "ecr:BatchGetImage",
           "ecr:GetDownloadUrlForLayer",
           "ecr:BatchCheckLayerAvailability",
+          "ecr:GetLifecyclePolicy"
+        ],
+        "Effect": "Allow",
+        "Resource": "*"
+      },
+      {
+        "Action": [
           "ecr:CreateRepository",
           "ecr:PutImageTagMutability",
-          "ecr:GetLifecyclePolicy",
           "ecr:PutLifecyclePolicy",
           "ecr:InitiateLayerUpload",
           "ecr:UploadLayerPart",
@@ -19,20 +26,16 @@
           "ecr:PutImage"
         ],
         "Effect": "Allow",
-        "Resource": "*"
+        "Resource": "arn:aws:ecr:*:*:repository/facets/*"
       },
       {
+        "Sid": "SelfTrust",
         "Action": [
           "iam:GetRole",
           "iam:UpdateAssumeRolePolicy"
         ],
         "Effect": "Allow",
-        "Resource": "arn:aws:iam::*:role/*",
-        "Condition": {
-          "StringEquals": {
-            "aws:ResourceTag/facets-setup-link": "${aws:PrincipalTag/facets-setup-link}"
-          }
-        }
+        "Resource": "__ROLE_ARN__"
       }
     ]
-  }
+}
