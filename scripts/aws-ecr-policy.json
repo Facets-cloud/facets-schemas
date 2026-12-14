@@ -9,8 +9,7 @@
           "ecr:ListImages",
           "ecr:BatchGetImage",
           "ecr:GetDownloadUrlForLayer",
-          "ecr:BatchCheckLayerAvailability",
-          "ecr:GetLifecyclePolicy"
+          "ecr:BatchCheckLayerAvailability"
         ],
         "Effect": "Allow",
         "Resource": "*"
