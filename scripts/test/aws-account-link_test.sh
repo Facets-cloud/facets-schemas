@@ -106,7 +106,7 @@ ok "curl -s https://facets-cloud.github.io/facets-schemas/scripts/aws-policy.jso
 no "--tags" "choice 1 adds no tag"
 no "accessScope" "choice 1 reports no scope, even with SCOPE_FIELD in the shell"
 [ "$(jq -c '[.Statement[] | select(.Sid == "SelfTrust") | .Resource, .Action]' "$ECR")" = '["__ROLE_ARN__",["iam:GetRole","iam:UpdateAssumeRolePolicy"]]' ] && echo "ok   aws-ecr-policy.json: SelfTrust reads and updates only the role's own trust" || { echo "FAIL aws-ecr-policy.json SelfTrust"; fail=1; }
-[ "$(jq -c '[.Statement[] | select(.Resource != "arn:aws:ecr:*:*:repository/facets/*") | .Action[] | select(test("Put|Create|Upload"))]' "$ECR")" = '[]' ] && echo "ok   aws-ecr-policy.json: writes only to facets/ repositories" || { echo "FAIL aws-ecr-policy.json writes outside facets/"; fail=1; }
+[ "$(jq -c '[.Statement[].Action[] | select(startswith("ecr:")) | select(test("Put|Create|Upload|Initiate|Complete|Delete|Set|Tag"))]' "$ECR")" = '[]' ] && echo "ok   aws-ecr-policy.json: read-only ECR" || { echo "FAIL aws-ecr-policy.json grants an ECR write"; fail=1; }
 [ "$(jq -c '[.Statement[].Action[] | select(startswith("ecr:") | not)]' "$ECR")" = '["iam:GetRole","iam:UpdateAssumeRolePolicy"]' ] && echo "ok   aws-ecr-policy.json: no other non-ECR action" || { echo "FAIL aws-ecr-policy.json grants an unexpected action"; fail=1; }
 
 # The original 4-argument flow keeps its usage line and still rejects a wrong argument count.
