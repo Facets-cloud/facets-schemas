@@ -1,5 +1,3 @@
-# Default owners (schemas, intents, docs).
-* @vishnukv-facets @rr0hit @ishaankalra
-
-# Files served to customers (curl ... | bash): review by security owners. Last match wins.
-/scripts/ @vishnukv-facets @rr0hit @pramodh-ayyappan
+# Every change needs an approving review from a schemas maintainer before it can merge
+# (enforced by the protect-master ruleset: code-owner review required).
+* @Facets-cloud/schemas-maintainers
