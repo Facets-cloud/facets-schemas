@@ -90,10 +90,13 @@ ACCOUNT_ID=$4
 echo "Select access mode:"
 echo "  1) Write access (default) - Use this to provision environments in AWS using Facets"
 echo "  2) Read-only access - Use this to discover Facets blueprint from existing setup"
+echo "  3) Container registry access - Use this to link an ECR registry (ECR permissions only)"
 read -p "Enter choice [1]: " ACCESS_MODE
 
 # Default to write mode if empty
 ACCESS_MODE=${ACCESS_MODE:-1}
+
+SCOPE_FIELD=""
 
 # If read-only mode is selected, download and execute the reader script
 if [ "$ACCESS_MODE" = "2" ]; then
@@ -119,15 +122,21 @@ if [ "$ACCESS_MODE" = "2" ]; then
 
     rm -f "$TEMP_SCRIPT"
     exit $EXIT_CODE
-elif [ "$ACCESS_MODE" != "1" ]; then
-    echo "Invalid choice. Defaulting to write access mode."
+elif [ "$ACCESS_MODE" = "3" ]; then
+    echo ""
+    echo "Container registry access mode selected. Continuing with ECR permissions only..."
+    echo ""
+    POLICY_URL="https://facets-cloud.github.io/facets-schemas/scripts/aws-ecr-policy.json"
+    SCOPE_FIELD=', "accessScope": "CONTAINER_REGISTRY"'
+else
+    if [ "$ACCESS_MODE" != "1" ]; then
+        echo "Invalid choice. Defaulting to write access mode."
+    fi
+    echo ""
+    echo "Write access mode selected. Continuing with full permissions..."
+    echo ""
+    POLICY_URL="https://facets-cloud.github.io/facets-schemas/scripts/aws-policy.json"
 fi
-
-echo ""
-echo "Write access mode selected. Continuing with full permissions..."
-echo ""
-
-POLICY_URL="https://facets-cloud.github.io/facets-schemas/scripts/aws-policy.json"
 
 EXTERNAL_ID=$(uuidgen)
 echo "Generated External ID: $EXTERNAL_ID"
@@ -148,6 +157,12 @@ fi
 
 ROLE_ARN=$(echo "$CREATE_ROLE_OUTPUT" | jq -r .Role.Arn)
 echo "Role created successfully: $ROLE_ARN"
+
+if [ "$ACCESS_MODE" = "3" ]; then
+    POLICY_JSON=$(echo "$POLICY_JSON" | jq -e --arg arn "$ROLE_ARN" \
+        '(.Statement[] | select(.Sid == "SelfTrust") | .Resource) = $arn') || {
+        echo "Failed to prepare the container registry policy."; exit 1; }
+fi
 
 # Save the policy to a temporary file
 POLICY_FILE=$(mktemp)
@@ -175,6 +190,6 @@ echo "Sleeping 10 seconds"
 sleep 10
 
 # Post data using curl
-curl -k -X POST "https://${CP_URL}/public/v1/link-aws" -H "accept: */*" -H "Content-Type: application/json; charset=utf-8" -d "{ \"payload\":{ \"externalId\": \"$EXTERNAL_ID\", \"iamRole\": \"$ROLE_ARN\", \"name\": \"$ROLE_NAME\" }, \"webhookId\": \"$WEBHOOK_ID\"}"
+curl -k -X POST "https://${CP_URL}/public/v1/link-aws" -H "accept: */*" -H "Content-Type: application/json; charset=utf-8" -d "{ \"payload\":{ \"externalId\": \"$EXTERNAL_ID\", \"iamRole\": \"$ROLE_ARN\", \"name\": \"$ROLE_NAME\"$SCOPE_FIELD }, \"webhookId\": \"$WEBHOOK_ID\"}"
 
 echo "Data posted successfully to ${CP_URL}."
