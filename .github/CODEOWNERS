@@ -1,0 +1,3 @@
+# Every change needs an approving review from a schemas maintainer before it can merge
+# (enforced by the protect-master ruleset: code-owner review required).
+* @Facets-cloud/schemas-maintainers
