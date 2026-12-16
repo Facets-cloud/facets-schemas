@@ -134,17 +134,17 @@ argv_has "externalId" && { echo "FAIL legacy: body in curl argv"; fail=1; } || e
 grep '^curl' "$LOG" | grep -qE '<<< \{"payload":\{"externalId":"[0-9A-Fa-f-]{36}","iamRole":"arn:aws:iam::444455556666:role/acme","name":"my-role"\},"webhookId":"64b0c0ffee"\}' \
   && echo "ok   legacy: exact callback body on stdin" || { echo "FAIL legacy body"; grep '^curl' "$LOG"; fail=1; }
 
-# Menu choice 3 downloads the container-registry policy over verified TLS, points its
-# trust-edit statement at the created role, and reports the scope; choice 1 does neither.
+# Menu choice 3 downloads the container-registry policy over verified TLS, attaches it
+# unchanged, and reports the scope; choice 1 does neither.
 ECR="$ECRP"
 echo 3 > "$T/mode3"
 STDIN="$T/mode3" run acme.console.facets.cloud acme hook1 111122223333; rc=$?
 [ $rc = 0 ] && echo "ok   choice 3 exit 0" || { echo "FAIL choice 3 exit $rc"; cat "$T/out"; fail=1; }
 ok "--proto =https --tlsv1.2 https://facets-cloud.github.io/facets-schemas/scripts/aws-ecr-policy.json" "choice 3 downloads aws-ecr-policy.json over verified TLS"
 no "--tags" "choice 3 adds no tag"
-[ "$(jq -r '.Statement[] | select(.Sid == "SelfTrust") | .Resource' "$T/attached.json")" = arn:aws:iam::444455556666:role/acme ] && ! grep -q __ROLE_ARN__ "$T/attached.json" && echo "ok   choice 3 attaches SelfTrust on the created role" || { echo "FAIL SelfTrust resource"; cat "$T/attached.json"; fail=1; }
+cmp -s "$T/attached.json" "$ECR" && echo "ok   choice 3 attaches the registry policy unchanged" || { echo "FAIL choice 3 attached policy"; cat "$T/attached.json"; fail=1; }
 grep '^curl' "$LOG" | grep -qF '"name":"acme","accessScope":"CONTAINER_REGISTRY"}' && echo "ok   choice 3 reports the container-registry scope" || { echo "FAIL choice 3 scope"; grep '^curl' "$LOG"; fail=1; }
-grep -q "ECR only" "$T/out" && echo "ok   choice 3 summary names ECR-only permissions" || { echo "FAIL choice 3 summary"; fail=1; }
+grep -q "ECR read-only: list repositories and images, no pull or push" "$T/out" && echo "ok   choice 3 summary names the read-only ECR permissions" || { echo "FAIL choice 3 summary"; fail=1; }
 YES=0 STDIN="$T/mode3" FACETS_PROMPT_IN="$T/no" run evil-cp.attacker.example my-role 64b0c0ffee 999999999999; rc=$?
 [ $rc != 0 ] && ! grep -q '^aws iam' "$LOG" && echo "ok   choice 3 aborts on no before any change" || { echo "FAIL choice 3 abort rc=$rc"; fail=1; }
 CURL_FAIL=1 STDIN="$T/mode3" run acme.console.facets.cloud acme hook1 111122223333; rc=$?
@@ -152,9 +152,11 @@ CURL_FAIL=1 STDIN="$T/mode3" run acme.console.facets.cloud acme hook1 1111222233
 export SCOPE_FIELD=', "accessScope": "FULL"' SCOPE=CONTAINER_REGISTRY; STDIN="$T/mode1" run acme.console.facets.cloud acme hook1 111122223333; unset SCOPE_FIELD SCOPE
 no "aws-ecr-policy.json" "choice 1 does not download the registry policy"
 no "accessScope" "choice 1 reports no scope, even with SCOPE/SCOPE_FIELD in the shell"
-[ "$(jq -c '[.Statement[] | select(.Sid == "SelfTrust") | .Resource, .Action]' "$ECR")" = '["__ROLE_ARN__",["iam:GetRole","iam:UpdateAssumeRolePolicy"]]' ] && echo "ok   aws-ecr-policy.json: SelfTrust reads and updates only the role's own trust" || { echo "FAIL aws-ecr-policy.json SelfTrust"; fail=1; }
-[ "$(jq -c '[.Statement[] | select(.Resource != "arn:aws:ecr:*:*:repository/facets/*") | .Action[] | select(test("Put|Create|Upload"))]' "$ECR")" = '[]' ] && echo "ok   aws-ecr-policy.json: writes only to facets/ repositories" || { echo "FAIL aws-ecr-policy.json writes outside facets/"; fail=1; }
-[ "$(jq -c '[.Statement[].Action[] | select(startswith("ecr:") | not)]' "$ECR")" = '["iam:GetRole","iam:UpdateAssumeRolePolicy"]' ] && echo "ok   aws-ecr-policy.json: no other non-ECR action" || { echo "FAIL aws-ecr-policy.json grants an unexpected action"; fail=1; }
+# The registry role can only list repositories and images: no IAM, no pull, no push.
+[ "$(jq -c '[.Statement[] | .Action] | flatten | sort' "$ECR")" = '["ecr:DescribeImages","ecr:DescribeRepositories","ecr:ListImages"]' ] && echo "ok   aws-ecr-policy.json: only DescribeRepositories, DescribeImages, ListImages" || { echo "FAIL aws-ecr-policy.json actions"; fail=1; }
+[ "$(jq -c '[.Statement[] | select(.Effect != "Allow" or .Sid != null or .Condition != null or .NotAction != null or .NotResource != null)]' "$ECR")" = '[]' ] && echo "ok   aws-ecr-policy.json: plain Allow statements only" || { echo "FAIL aws-ecr-policy.json statement shape"; fail=1; }
+grep -qiE '"(iam|sts):|SelfTrust|Put|Upload|Create|BatchGet|GetDownloadUrl|GetAuthorizationToken|BatchCheck|GetLifecyclePolicy' "$ECR" && { echo "FAIL aws-ecr-policy.json grants IAM, pull or push"; fail=1; } || echo "ok   aws-ecr-policy.json: no IAM, pull, auth or push action"
+grep -q SelfTrust "$S" && { echo "FAIL aws-account-link.sh still handles SelfTrust"; fail=1; } || echo "ok   aws-account-link.sh: no SelfTrust step"
 
 # Legacy flow now takes --trusted-role too; it lands in the trust policy.
 STDIN="$T/mode1" run acme.console.facets.cloud acme hook1 111122223333 --trusted-role "$R1"; rc=$?

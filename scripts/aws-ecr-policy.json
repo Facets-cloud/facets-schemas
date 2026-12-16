@@ -3,39 +3,12 @@
     "Statement": [
       {
         "Action": [
-          "ecr:GetAuthorizationToken",
           "ecr:DescribeRepositories",
           "ecr:DescribeImages",
-          "ecr:ListImages",
-          "ecr:BatchGetImage",
-          "ecr:GetDownloadUrlForLayer",
-          "ecr:BatchCheckLayerAvailability",
-          "ecr:GetLifecyclePolicy"
+          "ecr:ListImages"
         ],
         "Effect": "Allow",
         "Resource": "*"
-      },
-      {
-        "Action": [
-          "ecr:CreateRepository",
-          "ecr:PutImageTagMutability",
-          "ecr:PutLifecyclePolicy",
-          "ecr:InitiateLayerUpload",
-          "ecr:UploadLayerPart",
-          "ecr:CompleteLayerUpload",
-          "ecr:PutImage"
-        ],
-        "Effect": "Allow",
-        "Resource": "arn:aws:ecr:*:*:repository/facets/*"
-      },
-      {
-        "Sid": "SelfTrust",
-        "Action": [
-          "iam:GetRole",
-          "iam:UpdateAssumeRolePolicy"
-        ],
-        "Effect": "Allow",
-        "Resource": "__ROLE_ARN__"
       }
     ]
 }
