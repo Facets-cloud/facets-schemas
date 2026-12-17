@@ -1,8 +1,40 @@
-#!/bin/bash
+#!/usr/bin/env bash
+# Read-only AWS link, run by aws-account-link.sh (mode 2) or on its own:
+#   aws-account-link-reader.sh <CP_URL> <ROLE_NAME> <WEBHOOK_ID> <ACCOUNT_ID> [--trusted-role <role ARN>]... [--yes]
+# No set -e: the flow below checks each step's status itself and skips optional steps that fail.
 
-# Check if CP_URL, ROLE_NAME, WEBHOOK_ID, and ACCOUNT_ID were provided as arguments
-if [ "$#" -ne 4 ]; then
-    echo "Usage: $0 <CP_URL> <ROLE_NAME> <WEBHOOK_ID> <ACCOUNT_ID>"
+# --- Shared by the link scripts. Each one is downloaded on its own, so this block is copied, not sourced.
+ASSUME_YES=${FACETS_ASSUME_YES:-0}
+_args=()
+for _a in "$@"; do case "$_a" in -y|--yes) ASSUME_YES=1 ;; *) _args+=("$_a") ;; esac; done
+set -- ${_args[@]+"${_args[@]}"}
+die() { echo "ERROR: $*" >&2; exit 1; }
+check_host() { [[ "$1" =~ ^[A-Za-z0-9.-]+(:[0-9]+)?$ ]] || die "invalid control plane host: $1"; }
+# confirm <cp host> <line>...: show what will change and where the result goes, then require a typed "yes".
+confirm() {
+    local host=$1 reply=""; shift
+    {
+        echo; echo "This will:"; printf '  - %s\n' "$@"
+        echo "  - send the result to the Facets control plane at https://$host"
+        case "${host%:*}" in
+            *.facets.cloud|*.facetsapp.cloud) ;;
+            *) echo; echo "WARNING: $host is not a Facets-hosted control plane (*.facets.cloud, *.facetsapp.cloud)."
+               echo "Continue only if it is your own Facets control plane and you copied this command from it." ;;
+        esac
+        echo
+    } >&2
+    [ "$ASSUME_YES" = 1 ] && return 0
+    printf "Type 'yes' to continue: " >&2
+    # The terminal, not stdin, so this still asks when the script is piped in.
+    if ! read -r reply 2>/dev/null < "${FACETS_PROMPT_IN:-/dev/tty}"; then
+        echo >&2; die "no terminal to confirm on; re-run with --yes to skip the confirmation"
+    fi
+    [ "$reply" = yes ] || { echo "Aborted. Nothing was changed." >&2; exit 1; }
+}
+# --- end of shared block
+
+if [ "$#" -lt 4 ]; then
+    echo "Usage: $0 <CP_URL> <ROLE_NAME> <WEBHOOK_ID> <ACCOUNT_ID> [--trusted-role <role ARN>]... [--yes]"
     exit 1
 fi
 
@@ -10,13 +42,41 @@ CP_URL=$1
 ROLE_NAME=$2
 WEBHOOK_ID=$3
 ACCOUNT_ID=$4
+shift 4
+TRUSTED=()
+while [ "$#" -gt 0 ]; do
+    [ "$1" = "--trusted-role" ] && [ "$#" -ge 2 ] || die "unexpected argument: $1"
+    TRUSTED+=("$2")
+    shift 2
+done
+command -v jq >/dev/null || die "jq not found"
+check_host "$CP_URL"
+[[ "$ROLE_NAME" =~ ^[A-Za-z0-9+=,.@_-]{1,64}$ ]] || die "invalid role name: $ROLE_NAME"
+[ -n "$WEBHOOK_ID" ] || die "webhook id is required"
+[[ "$ACCOUNT_ID" =~ ^[0-9]{12}$ ]] || die "Facets AWS account id must be 12 digits: $ACCOUNT_ID"
+for arn in ${TRUSTED[@]+"${TRUSTED[@]}"}; do
+    # ponytail: + not {1,512}: macOS regex caps repeat counts at 255; length checked apart
+    [[ "$arn" =~ ^arn:aws:iam::${ACCOUNT_ID}:role/[A-Za-z0-9+=,.@_/-]+$ ]] && [ "${#arn}" -le 600 ] || die "trusted role must be a role in AWS account $ACCOUNT_ID: $arn"
+done
+
+TARGET=$(aws sts get-caller-identity --query Account --output text 2>/dev/null)
+if [ "${#TRUSTED[@]}" -gt 0 ]; then TRUSTED_BY="only the Facets role(s) ${TRUSTED[*]}, with an external ID"
+else TRUSTED_BY="any principal in AWS account $ACCOUNT_ID (Facets), with an external ID"; fi
+confirm "$CP_URL" \
+    "create (or reuse, if you agree) IAM role $ROLE_NAME in AWS account ${TARGET:-(unknown: aws sts get-caller-identity failed)}" \
+    "let it be assumed by $TRUSTED_BY" \
+    "attach read-only policies: ReadOnlyAccess, AmazonSSMReadOnlyAccess, and SSM session start/stop (inline)" \
+    "optionally (you are asked next) give it read-only access to EKS clusters you pick"
 
 # Generate External ID
 EXTERNAL_ID=$(uuidgen)
 echo "Generated External ID: $EXTERNAL_ID"
 
 # Create trust policy
-TRUST_POLICY="{\"Version\": \"2012-10-17\", \"Statement\": [{\"Effect\": \"Allow\", \"Principal\": {\"AWS\": \"arn:aws:iam::$ACCOUNT_ID:root\"}, \"Action\": \"sts:AssumeRole\", \"Condition\": {\"StringEquals\": {\"sts:ExternalId\": \"$EXTERNAL_ID\"}}}]}"
+TRUST_POLICY=$(jq -cn --arg acct "$ACCOUNT_ID" --arg ext "$EXTERNAL_ID" \
+    --argjson roles "$(jq -cn '$ARGS.positional | unique' --args ${TRUSTED[@]+"${TRUSTED[@]}"})" \
+    '{Version:"2012-10-17",Statement:[{Effect:"Allow",Principal:{AWS:("arn:aws:iam::"+$acct+":root")},Action:"sts:AssumeRole",
+      Condition:({StringEquals:{"sts:ExternalId":$ext}} | if ($roles|length) > 0 then .StringEquals["aws:PrincipalArn"]=$roles else . end)}]}')
 
 # Create IAM role
 CREATE_ROLE_OUTPUT=$(aws iam create-role --role-name "$ROLE_NAME" --assume-role-policy-document "$TRUST_POLICY" --description "Read-only role for Facets discovery" 2>&1)
@@ -25,7 +85,7 @@ CREATE_ROLE_EXIT_CODE=$?
 if [ $CREATE_ROLE_EXIT_CODE -ne 0 ]; then
     if echo "$CREATE_ROLE_OUTPUT" | grep -q "EntityAlreadyExists"; then
         echo "Role '$ROLE_NAME' already exists."
-        read -p "Do you want to use the existing role? (y/n): " USE_EXISTING
+        read -r -p "Do you want to use the existing role? (y/n): " USE_EXISTING
 
         if [[ "$USE_EXISTING" =~ ^[Yy]$ ]]; then
             # Get existing role ARN
@@ -100,11 +160,11 @@ declare -a JUMPBOX_INFO
 
 # Ask if user wants to add EKS cluster read access
 echo ""
-read -p "Do you want to add read access to EKS clusters? (y/n): " ADD_EKS_ACCESS
+read -r -p "Do you want to add read access to EKS clusters? (y/n): " ADD_EKS_ACCESS
 
 if [[ "$ADD_EKS_ACCESS" =~ ^[Yy]$ ]]; then
     # Prompt for AWS region
-    read -p "Enter AWS region (e.g., us-east-1): " AWS_REGION
+    read -r -p "Enter AWS region (e.g., us-east-1): " AWS_REGION
 
     if [ -z "$AWS_REGION" ]; then
         echo "No region provided. Skipping EKS configuration..."
@@ -127,7 +187,7 @@ if [[ "$ADD_EKS_ACCESS" =~ ^[Yy]$ ]]; then
             done
             echo ""
             echo "Enter cluster names separated by spaces (or 'all' for all clusters):"
-            read -p "Clusters: " CLUSTER_INPUT
+            read -r -p "Clusters: " CLUSTER_INPUT
 
             SELECTED_CLUSTERS=()
             if [[ "$CLUSTER_INPUT" == "all" ]]; then
@@ -160,7 +220,7 @@ if [[ "$ADD_EKS_ACCESS" =~ ^[Yy]$ ]]; then
                         echo ""
                         echo "  Cluster '$CLUSTER_NAME' currently only supports ConfigMap-based authentication."
                         echo "  Enabling IAM access entries is safe - all existing aws-auth ConfigMap entries continue to work."
-                        read -p "  Enable IAM access for this cluster? (y/n): " UPGRADE_CLUSTER
+                        read -r -p "  Enable IAM access for this cluster? (y/n): " UPGRADE_CLUSTER
 
                         if [[ "$UPGRADE_CLUSTER" =~ ^[Yy]$ ]]; then
                             echo "  Enabling IAM access entries..."
@@ -256,7 +316,7 @@ if [[ "$ADD_EKS_ACCESS" =~ ^[Yy]$ ]]; then
                         echo "  Note: Cluster '$CLUSTER_NAME' has a private endpoint only."
                         echo "  A jumpbox (EC2 instance with SSM) in the cluster VPC is required for kubectl access."
                         echo ""
-                        read -p "  Do you want to select a jumpbox instance now? (y/n): " SELECT_JUMPBOX
+                        read -r -p "  Do you want to select a jumpbox instance now? (y/n): " SELECT_JUMPBOX
 
                         if [[ "$SELECT_JUMPBOX" =~ ^[Yy]$ ]]; then
                             # Find instances in cluster VPC with SSM connected
@@ -303,7 +363,7 @@ if [[ "$ADD_EKS_ACCESS" =~ ^[Yy]$ ]]; then
                                         echo "    $((i+1))) $inst_id ($inst_name)"
                                     done
                                     echo ""
-                                    read -p "  Select instance number (or press Enter to skip): " INSTANCE_CHOICE
+                                    read -r -p "  Select instance number (or press Enter to skip): " INSTANCE_CHOICE
 
                                     if [ -n "$INSTANCE_CHOICE" ] && [ "$INSTANCE_CHOICE" -ge 1 ] && [ "$INSTANCE_CHOICE" -le ${#VPC_INSTANCES[@]} ]; then
                                         SELECTED_INSTANCE="${VPC_INSTANCES[$((INSTANCE_CHOICE-1))]}"
@@ -333,10 +393,13 @@ sleep 10
 
 # Post data using curl
 echo "Sending data to Facets..."
-CURL_RESPONSE=$(curl -k -s -w "\n%{http_code}" -X POST "https://${CP_URL}/public/v1/link-aws" \
+# No --fail: the status and body are reported below. The body goes on stdin, not in argv.
+CURL_RESPONSE=$(jq -cn --arg w "$WEBHOOK_ID" --arg e "$EXTERNAL_ID" --arg r "$ROLE_ARN" --arg n "$ROLE_NAME" \
+        '{payload:{externalId:$e,iamRole:$r,name:$n},webhookId:$w}' |
+    curl --silent --show-error --proto '=https' --tlsv1.2 -w "\n%{http_code}" -X POST "https://${CP_URL}/public/v1/link-aws" \
     -H "accept: */*" \
     -H "Content-Type: application/json; charset=utf-8" \
-    -d "{ \"payload\":{ \"externalId\": \"$EXTERNAL_ID\", \"iamRole\": \"$ROLE_ARN\", \"name\": \"$ROLE_NAME\" }, \"webhookId\": \"$WEBHOOK_ID\"}")
+    --data-binary @-)
 
 HTTP_CODE=$(echo "$CURL_RESPONSE" | tail -n1)
 RESPONSE_BODY=$(echo "$CURL_RESPONSE" | sed '$d')

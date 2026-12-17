@@ -23,7 +23,9 @@ exit 0
 S
 cat > "$T/bin/curl" <<'S'
 #!/bin/bash
-printf 'curl %s\n' "$*" >> "$LOG"
+# The body comes on stdin (--data-binary @-); it is logged after "<<<" so argv and body can be told apart.
+body=""; case " $* " in *" @- "*) body=$(cat) ;; esac
+printf 'curl %s <<< %s\n' "$*" "$body" >> "$LOG"
 # Like real curl: with -f an HTTP error drops the body and exits 22; without -f the
 # body is written and -w '%{http_code}' prints the status.
 out=""; prev=""; failflag=""; for a in "$@"; do [ "$prev" = "-o" ] && out=$a; case "$a" in -f|-fsS|-fsSL|-fs) failflag=1;; esac; prev=$a; done
@@ -48,7 +50,7 @@ echo '{"projectRoles":["roles/viewer","roles/iam.securityReviewer"],"apis":[],'"
 fail=0
 ok() { grep -qF -- "$1" "$LOG" && echo "ok   $2" || { echo "FAIL $2"; fail=1; }; }
 no() { grep -qF -- "$1" "$LOG" && { echo "FAIL $2"; fail=1; } || echo "ok   $2"; }
-run() { LOG="$T/log"; : > "$LOG"; export LOG PATH="$T/bin:$PATH" CP_SCHEME=http; "$S" "$@" >"$T/out" 2>&1; }
+run() { LOG="$T/log"; : > "$LOG"; export LOG PATH="$T/bin:$PATH" CP_SCHEME=http FACETS_ASSUME_YES="${YES-1}"; "$S" "$@" >"$T/out" 2>&1; }
 
 run cp.example:8080 acme hook1 --grants "$T/full.json"; rc=$?
 [ $rc = 0 ] && echo "ok   full exit 0" || { echo "FAIL full exit $rc"; cat "$T/out"; fail=1; }
@@ -64,7 +66,7 @@ no "principalSet://" "full: no set-wide binding"
 no "create-aws" "full: no AWS provider"
 no "attribute.aws_" "full: no AWS attributes"
 no "remove-iam-policy-binding" "full: nothing to remove"
-ok '-d {"webhookId":"hook1","payload":{"authType":"WORKLOAD_IDENTITY","name":"acme","project":"my-proj","projectNumber":"123456","serviceAccountEmail":"facets-acme@my-proj.iam.gserviceaccount.com","workloadIdentityPool":"facets-cp-pool","workloadIdentityProvider":"facets-k8s-0123456789ab"}} -o' "full: exact POST body"
+ok '<<< {"webhookId":"hook1","payload":{"authType":"WORKLOAD_IDENTITY","name":"acme","project":"my-proj","projectNumber":"123456","serviceAccountEmail":"facets-acme@my-proj.iam.gserviceaccount.com","workloadIdentityPool":"facets-cp-pool","workloadIdentityProvider":"facets-k8s-0123456789ab"}}' "full: exact POST body"
 ok "http://cp.example:8080/public/v1/link-gcp" "full: URL"
 no "keys create" "full: no keys create"
 grep -q 'trusts system:serviceaccount:default:release-pod-sa-1234 system:serviceaccount:facets:release-pod-sa-1234)' "$T/out" && echo "ok   full: summary names the trusted accounts" || { echo "FAIL summary"; cat "$T/out"; fail=1; }
@@ -152,7 +154,7 @@ no "sts.googleapis.com" "imp: sts not enabled"
 ok "service-accounts create facets-acme" "imp: SA created"
 ok "services enable iam.googleapis.com iamcredentials.googleapis.com" "imp: iamcredentials enabled"
 ok "service-accounts add-iam-policy-binding facets-acme@my-proj.iam.gserviceaccount.com --project my-proj --role roles/iam.serviceAccountTokenCreator --member serviceAccount:facets-root-sa@cp-proj.iam.gserviceaccount.com" "imp: tokenCreator on the SA only"
-ok '-d {"webhookId":"hook1","payload":{"authType":"IMPERSONATION","name":"acme","project":"my-proj","projectNumber":"123456","serviceAccountEmail":"facets-acme@my-proj.iam.gserviceaccount.com","impersonatorServiceAccount":"facets-root-sa@cp-proj.iam.gserviceaccount.com"}} -o' "imp: exact POST body"
+ok '<<< {"webhookId":"hook1","payload":{"authType":"IMPERSONATION","name":"acme","project":"my-proj","projectNumber":"123456","serviceAccountEmail":"facets-acme@my-proj.iam.gserviceaccount.com","impersonatorServiceAccount":"facets-root-sa@cp-proj.iam.gserviceaccount.com"}}' "imp: exact POST body"
 grep -q 'Linked.*impersonation mode' "$T/out" && echo "ok   imp: summary names mode" || { echo "FAIL imp summary"; fail=1; }
 
 IAM_LAG=2 run cp.example acme hook1 --grants "$T/imp.json"; rc=$?
@@ -180,4 +182,14 @@ SA_LAG=2 run cp.example acme hook1 --grants "$T/imp.json"; rc=$?
 [ $rc = 0 ] && [ "$(grep -c '^sleep 10' "$LOG")" = 2 ] && grep -q 'link-gcp' "$LOG" && echo "ok   binding retried while the new SA propagates" || { echo "FAIL SA_LAG=2 rc=$rc"; cat "$T/out"; fail=1; }
 SA_LAG=99 run cp.example acme hook1 --grants "$T/imp.json"; rc=$?
 [ $rc != 0 ] && [ "$(grep -c '^sleep 10' "$LOG")" = 5 ] && ! grep -q 'link-gcp' "$LOG" && grep -q 'could not grant' "$T/out" && echo "ok   gives up after 6 tries, no callback" || { echo "FAIL SA_LAG=99 rc=$rc"; cat "$T/out"; fail=1; }
+# Confirmation gate: a foreign host is shown with a warning and nothing changes without a typed "yes".
+echo no > "$T/no"
+YES=0 FACETS_PROMPT_IN="$T/no" run evil-cp.attacker.example acme hook1 --grants "$T/full.json" --project my-proj; rc=$?
+[ $rc != 0 ] && grep -q "WARNING: evil-cp.attacker.example is not a Facets-hosted" "$T/out" && grep -q "grant it 1 project role(s): roles/owner" "$T/out" \
+  && ! grep -qE 'services enable|service-accounts create|^curl' "$LOG" && echo "ok   spoof: shown, aborted, nothing changed" || { echo "FAIL spoof rc=$rc"; cat "$T/out"; fail=1; }
+YES=0 run evil-cp.attacker.example acme hook1 --grants "$T/full.json" --project my-proj --yes; rc=$?
+[ $rc = 0 ] && ok "service-accounts create facets-acme" "spoof: --yes proceeds" || { echo "FAIL --yes rc=$rc"; fail=1; }
+no " -d " "callback body not in curl argv"
+ok "--proto =http --tlsv1.2" "curl pinned to the scheme and TLS 1.2+"
+
 exit $fail

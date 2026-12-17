@@ -1,14 +1,49 @@
-#!/bin/bash
+#!/usr/bin/env bash
+# Usage: azure-account-link-reader.sh <CP_URL> <PRINCIPAL_NAME> <WEBHOOK_ID> [--yes]
+# No set -e: the flow below checks each step's status itself and skips optional steps that fail.
 
-# Check if CP_URL, PRINCIPAL_NAME, and WEBHOOK_ID were provided as arguments
+# --- Shared by the link scripts. Each one is downloaded on its own, so this block is copied, not sourced.
+ASSUME_YES=${FACETS_ASSUME_YES:-0}
+_args=()
+for _a in "$@"; do case "$_a" in -y|--yes) ASSUME_YES=1 ;; *) _args+=("$_a") ;; esac; done
+set -- ${_args[@]+"${_args[@]}"}
+die() { echo "ERROR: $*" >&2; exit 1; }
+check_host() { [[ "$1" =~ ^[A-Za-z0-9.-]+(:[0-9]+)?$ ]] || die "invalid control plane host: $1"; }
+# confirm <cp host> <line>...: show what will change and where the result goes, then require a typed "yes".
+confirm() {
+    local host=$1 reply=""; shift
+    {
+        echo; echo "This will:"; printf '  - %s\n' "$@"
+        echo "  - send the result to the Facets control plane at https://$host"
+        case "${host%:*}" in
+            *.facets.cloud|*.facetsapp.cloud) ;;
+            *) echo; echo "WARNING: $host is not a Facets-hosted control plane (*.facets.cloud, *.facetsapp.cloud)."
+               echo "Continue only if it is your own Facets control plane and you copied this command from it." ;;
+        esac
+        echo
+    } >&2
+    [ "$ASSUME_YES" = 1 ] && return 0
+    printf "Type 'yes' to continue: " >&2
+    # The terminal, not stdin, so this still asks when the script is piped in.
+    if ! read -r reply 2>/dev/null < "${FACETS_PROMPT_IN:-/dev/tty}"; then
+        echo >&2; die "no terminal to confirm on; re-run with --yes to skip the confirmation"
+    fi
+    [ "$reply" = yes ] || { echo "Aborted. Nothing was changed." >&2; exit 1; }
+}
+# --- end of shared block
+
 if [ "$#" -ne 3 ]; then
-    echo "Usage: $0 <CP_URL> <PRINCIPAL_NAME> <WEBHOOK_ID>"
+    echo "Usage: $0 <CP_URL> <PRINCIPAL_NAME> <WEBHOOK_ID> [--yes]"
     exit 1
 fi
 
 CP_URL=$1
 PRINCIPAL_NAME="$2"
 WEBHOOK_ID=$3
+check_host "$CP_URL"
+[ -n "$PRINCIPAL_NAME" ] || die "principal name is required"
+[ -n "$WEBHOOK_ID" ] || die "webhook id is required"
+command -v jq >/dev/null || die "jq not found"
 
 # Track if aks-preview extension was removed
 EXTENSION_REMOVED=false
@@ -32,7 +67,9 @@ fi
 
 # Display subscriptions and prompt for choice
 echo "Please select a subscription by number:"
+SUBSCRIPTION_ID=""
 IFS=$'\n' # Ensure we split lines on newlines
+# shellcheck disable=SC2086 # split on the newlines set just above
 select SUBSCRIPTION_LINE in $SUBSCRIPTIONS; do
     SUBSCRIPTION_NAME=$(echo "$SUBSCRIPTION_LINE" | cut -d":" -f1)
     SUBSCRIPTION_ID=$(echo "$SUBSCRIPTION_LINE" | cut -d":" -f2)
@@ -43,6 +80,13 @@ select SUBSCRIPTION_LINE in $SUBSCRIPTIONS; do
         echo "Invalid selection. Please select a number from the list."
     fi
 done
+[ -n "$SUBSCRIPTION_ID" ] || die "no subscription selected"
+IFS=$' \t\n'
+
+confirm "$CP_URL" \
+    "create service principal facets-$PRINCIPAL_NAME with the Reader role on Azure subscription '$SUBSCRIPTION_NAME' ($SUBSCRIPTION_ID) and a client secret" \
+    "optionally (you are asked next) give it read and run-command access to AKS clusters you pick" \
+    "send the client secret to Facets (it is not shown here)"
 
 # Set the subscription context
 az account set --subscription "$SUBSCRIPTION_ID" &>/dev/null
@@ -58,11 +102,11 @@ MAX_RETRIES=4
 RETRY_WAIT=30
 
 for i in $(seq 1 $MAX_RETRIES); do
-    SP_JSON=$(az ad sp create-for-rbac --name "facets-$PRINCIPAL_NAME" --role "Reader" --scopes /subscriptions/"$SUBSCRIPTION_ID" --only-show-errors 2>&1)
-    if [ $? -eq 0 ]; then
+    # stderr apart from SP_JSON: a warning in front of the JSON breaks jq below.
+    if SP_JSON=$(az ad sp create-for-rbac --name "facets-$PRINCIPAL_NAME" --role "Reader" --scopes /subscriptions/"$SUBSCRIPTION_ID" --only-show-errors --output json); then
         break
     fi
-    if [ $i -lt $MAX_RETRIES ]; then
+    if [ "$i" -lt $MAX_RETRIES ]; then
         echo "Service Principal creation failed (attempt $i/$MAX_RETRIES). Retrying in ${RETRY_WAIT}s..."
         sleep $RETRY_WAIT
     else
@@ -77,11 +121,12 @@ CLIENT_SECRET=$(echo "$SP_JSON" | jq -r .password)
 TENANT_ID=$(echo "$SP_JSON" | jq -r .tenant)
 
 echo "Service Principal created successfully."
-echo "$SP_JSON"
+# Never print the password: it ends up in screen shares and logs.
+echo "$SP_JSON" | jq 'del(.password)'
 
 # Ask if user wants to add AKS cluster read access
 echo ""
-read -p "Do you want to add read access to AKS clusters? (y/n): " ADD_AKS_ACCESS
+read -r -p "Do you want to add read access to AKS clusters? (y/n): " ADD_AKS_ACCESS
 
 if [[ "$ADD_AKS_ACCESS" =~ ^[Yy]$ ]]; then
     echo "Fetching AKS clusters in subscription..."
@@ -94,7 +139,7 @@ if [[ "$ADD_AKS_ACCESS" =~ ^[Yy]$ ]]; then
         echo "Detected an Azure CLI extension issue with 'aks-preview'."
         echo "The extension has a broken dependency that prevents AKS commands from working."
         echo ""
-        read -p "Temporarily remove 'aks-preview' extension to continue? (It will be reinstalled at the end) [y/N]: " REMOVE_EXTENSION
+        read -r -p "Temporarily remove 'aks-preview' extension to continue? (It will be reinstalled at the end) [y/N]: " REMOVE_EXTENSION
 
         if [[ "$REMOVE_EXTENSION" =~ ^[Yy]$ ]]; then
             echo "Removing aks-preview extension..."
@@ -140,11 +185,11 @@ if [[ "$ADD_AKS_ACCESS" =~ ^[Yy]$ ]]; then
             echo "$RBAC_ENABLED_CLUSTERS" | jq -r '.[] | "  - \(.name) (RG: \(.resourceGroup))"'
             echo ""
             echo "Enter cluster names separated by spaces (or 'all' for all clusters):"
-            read -p "Clusters: " CLUSTER_INPUT
+            read -r -p "Clusters: " CLUSTER_INPUT
 
             SELECTED_CLUSTERS=()
             if [[ "$CLUSTER_INPUT" == "all" ]]; then
-                SELECTED_CLUSTERS=($(echo "$RBAC_ENABLED_CLUSTERS" | jq -r '.[].name'))
+                read -r -d '' -a SELECTED_CLUSTERS < <(echo "$RBAC_ENABLED_CLUSTERS" | jq -r '.[].name') || true
             else
                 read -ra SELECTED_CLUSTERS <<< "$CLUSTER_INPUT"
             fi
@@ -252,22 +297,21 @@ echo ""
 echo "Sleeping 10 seconds..."
 sleep 10
 
-# Prepare the curl request
-CURL_DATA=$(jq -n \
+# The secret reaches jq through its environment and curl on stdin, never through argv (visible in ps).
+CURL_RESPONSE=$(FACETS_CLIENT_SECRET=$CLIENT_SECRET jq -cn \
   --arg name "$PRINCIPAL_NAME" \
   --arg clientId "$CLIENT_ID" \
-  --arg clientSecret "$CLIENT_SECRET" \
   --arg subscriptionId "$SUBSCRIPTION_ID" \
   --arg tenantId "$TENANT_ID" \
   --arg webhookId "$WEBHOOK_ID" \
-  '{payload: {name: $name, clientId: $clientId, clientSecret: $clientSecret, subscriptionId: $subscriptionId, tenantId: $tenantId}, webhookId: $webhookId}')
-
-CURL_RESPONSE=$(curl -k -s -w "\n%{http_code}" -X POST "https://$CP_URL/public/v1/link-azure" -H "accept: */*" -H "Content-Type: application/json; charset=utf-8" -d "$CURL_DATA")
+  '{payload: {name: $name, clientId: $clientId, clientSecret: $ENV.FACETS_CLIENT_SECRET, subscriptionId: $subscriptionId, tenantId: $tenantId}, webhookId: $webhookId}' |
+  curl --silent --show-error --proto '=https' --tlsv1.2 -w "\n%{http_code}" -X POST "https://$CP_URL/public/v1/link-azure" \
+    -H "accept: */*" -H "Content-Type: application/json; charset=utf-8" --data-binary @-)
 
 HTTP_CODE=$(echo "$CURL_RESPONSE" | tail -n1)
 RESPONSE_BODY=$(echo "$CURL_RESPONSE" | sed '$d')
 
-if [ "$HTTP_CODE" -ne 200 ]; then
+if [ "$HTTP_CODE" != 200 ]; then
     echo "Failed to send data to the specified URL. HTTP response code: $HTTP_CODE"
     echo "Response body: $RESPONSE_BODY"
     exit 1
