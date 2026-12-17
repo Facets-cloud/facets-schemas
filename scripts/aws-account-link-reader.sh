@@ -70,7 +70,6 @@ confirm "$CP_URL" \
 
 # Generate External ID
 EXTERNAL_ID=$(uuidgen)
-echo "Generated External ID: $EXTERNAL_ID"
 
 # Create trust policy
 TRUST_POLICY=$(jq -cn --arg acct "$ACCOUNT_ID" --arg ext "$EXTERNAL_ID" \
@@ -416,7 +415,6 @@ echo "============================================"
 echo "Summary"
 echo "============================================"
 echo "  Role ARN: $ROLE_ARN"
-echo "  External ID: $EXTERNAL_ID"
 
 # Print jumpbox info if any private clusters were configured
 if [ ${#JUMPBOX_INFO[@]} -gt 0 ]; then
