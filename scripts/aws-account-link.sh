@@ -199,11 +199,24 @@ if [ "$ACCESS_MODE" = "3" ]; then
     echo ""
     SCOPE=CONTAINER_REGISTRY
     POLICY_DESC="ECR read-only: list repositories and images, no pull or push"
-    # ponytail: fetched at run time like the reader (verified TLS, --fail); pin it with the reader once scripts are versioned.
-    POLICY_URL="https://facets-cloud.github.io/facets-schemas/scripts/aws-ecr-policy.json"
-    curl --fail --silent --show-error --proto '=https' --tlsv1.2 "$POLICY_URL" > "$POLICY_FILE" \
-        || die "failed to download the container registry policy from $POLICY_URL"
-    jq -e '.Statement | length > 0' "$POLICY_FILE" >/dev/null || die "$POLICY_URL is not an IAM policy"
+    # Embedded like the write policy, so it can't change between download and run.
+    # scripts/aws-ecr-policy.json is the same policy, kept for older copies of this script.
+    cat > "$POLICY_FILE" <<'POLICY'
+{
+    "Version": "2012-10-17",
+    "Statement": [
+      {
+        "Action": [
+          "ecr:DescribeRepositories",
+          "ecr:DescribeImages",
+          "ecr:ListImages"
+        ],
+        "Effect": "Allow",
+        "Resource": "*"
+      }
+    ]
+}
+POLICY
 else
     if [ "$ACCESS_MODE" != "1" ]; then
         echo "Invalid choice. Defaulting to write access mode."
