@@ -135,6 +135,10 @@ grep '^curl' "$LOG" | grep -qE '<<< \{"payload":\{"externalId":"[0-9A-Fa-f-]{36}
   && echo "ok   legacy: exact callback body on stdin" || { echo "FAIL legacy body"; grep '^curl' "$LOG"; fail=1; }
 legacy_ext=$(grep -o '"sts:ExternalId":"[^"]*"' "$LOG" | head -1 | cut -d'"' -f4)
 [ -n "$legacy_ext" ] && ! grep -qF "$legacy_ext" "$T/out" && echo "ok   legacy: external id not printed" || { echo "FAIL legacy: external id printed"; fail=1; }
+CURL_FAIL=1 STDIN="$T/mode1" run acme.console.facets.cloud acme hook1 111122223333; rc=$?
+legacy_ext=$(grep -o '"sts:ExternalId":"[^"]*"' "$LOG" | head -1 | cut -d'"' -f4)
+[ $rc != 0 ] && grep -qF "aws iam get-role --role-name 'acme'" "$T/out" && ! grep -qF "$legacy_ext" "$T/out" \
+  && echo "ok   legacy: failed callback says how to read the external id, without printing it" || { echo "FAIL legacy callback failure rc=$rc"; cat "$T/out"; fail=1; }
 
 # Menu choice 3 downloads the container-registry policy over verified TLS, points its
 # trust-edit statement at the created role, and reports the scope; choice 1 does neither.

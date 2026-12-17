@@ -308,7 +308,7 @@ jq -cn --arg w "$WEBHOOK_ID" --arg e "$EXTERNAL_ID" --arg r "$ROLE_ARN" --arg n 
         '{payload:({externalId:$e,iamRole:$r,name:$n} + (if $s == "" then {} else {accessScope:$s} end)),webhookId:$w}' |
     curl --fail --silent --show-error --proto '=https' --tlsv1.2 -X POST "https://${CP_URL}/public/v1/link-aws" \
         -H "accept: */*" -H "Content-Type: application/json; charset=utf-8" --data-binary @- \
-    || die "Could not send the role to ${CP_URL}. The role is in place; contact Facets support with the role ARN above."
+    || die "Could not send the role to ${CP_URL}. The role is in place; contact Facets support with the role ARN above. Its external ID is in the role's trust policy: aws iam get-role --role-name '$ROLE_NAME' --query 'Role.AssumeRolePolicyDocument.Statement[0].Condition.StringEquals'"
 echo
 
 echo "Data posted successfully to ${CP_URL}."
