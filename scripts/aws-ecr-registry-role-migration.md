@@ -34,11 +34,17 @@ ROLE=<account name>
 aws iam get-role-policy --role-name "$ROLE" --policy-name "$ROLE-Policy" \
   --query 'PolicyDocument.Statement[].Sid' --output text
 
-# Replace it with the read/list-only policy.
-curl -fsSLO --proto =https --tlsv1.2 https://facets-cloud.github.io/facets-schemas/scripts/aws-ecr-policy.json
-aws iam put-role-policy --role-name "$ROLE" --policy-name "$ROLE-Policy" \
-  --policy-document file://aws-ecr-policy.json
-rm aws-ecr-policy.json
+# Replace it with the read/list-only policy (the same policy aws-account-link.sh embeds).
+aws iam put-role-policy --role-name "$ROLE" --policy-name "$ROLE-Policy" --policy-document '{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Action": ["ecr:DescribeRepositories", "ecr:DescribeImages", "ecr:ListImages"],
+      "Effect": "Allow",
+      "Resource": "*"
+    }
+  ]
+}'
 ```
 
 Once Facets gives you the control plane role ARN, also limit the trust to that role. This

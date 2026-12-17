@@ -153,6 +153,8 @@ no "accessScope" "choice 1 reports no scope, even with SCOPE/SCOPE_FIELD in the 
 [ "$(jq -c '[.Statement[] | .Action] | flatten | sort' "$ECR")" = '["ecr:DescribeImages","ecr:DescribeRepositories","ecr:ListImages"]' ] && echo "ok   aws-ecr-policy.json: only DescribeRepositories, DescribeImages, ListImages" || { echo "FAIL aws-ecr-policy.json actions"; fail=1; }
 [ "$(jq -c '[.Statement[] | select(.Effect != "Allow" or .Sid != null or .Condition != null or .NotAction != null or .NotResource != null)]' "$ECR")" = '[]' ] && echo "ok   aws-ecr-policy.json: plain Allow statements only" || { echo "FAIL aws-ecr-policy.json statement shape"; fail=1; }
 grep -qiE '"(iam|sts):|SelfTrust|Put|Upload|Create|BatchGet|GetDownloadUrl|GetAuthorizationToken|BatchCheck|GetLifecyclePolicy' "$ECR" && { echo "FAIL aws-ecr-policy.json grants IAM, pull or push"; fail=1; } || echo "ok   aws-ecr-policy.json: no IAM, pull, auth or push action"
+doc_policy=$(awk "/--policy-document '\\{\$/{p=1; print \"{\"; next} p && /^\\}'\$/{print \"}\"; exit} p" "$(dirname "$S")/aws-ecr-registry-role-migration.md")
+[ "$(echo "$doc_policy" | jq -S .)" = "$(jq -S . "$ECRP")" ] && echo "ok   migration doc inlines the same policy" || { echo "FAIL migration doc policy differs"; fail=1; }
 grep -q SelfTrust "$S" && { echo "FAIL aws-account-link.sh still handles SelfTrust"; fail=1; } || echo "ok   aws-account-link.sh: no SelfTrust step"
 
 # Legacy flow now takes --trusted-role too; it lands in the trust policy.
