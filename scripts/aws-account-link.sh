@@ -128,8 +128,8 @@ if [ "$#" -ge 6 ] && [ "$5" = "--policy" ]; then
     # carries the control plane's reason. The status is checked below instead.
     CODE=$(jq -cn --arg w "$WEBHOOK_ID" --arg e "$EXTERNAL_ID" --arg r "$ROLE_ARN" --arg n "$ROLE_NAME" \
             '{webhookId:$w,payload:{externalId:$e,iamRole:$r,name:$n}}' |
-        curl -sS --proto "=${CP_SCHEME:-https}" --tlsv1.2 --retry 3 -X POST -H 'Content-Type: application/json' --data-binary @- -o "$RESP" \
-        -w '%{http_code}' "${CP_SCHEME:-https}://${CP_HOST}/public/v1/link-aws") || die "could not reach the control plane at $CP_HOST"
+        curl -sS --proto "=${FACETS_TEST_CP_SCHEME:-https}" --tlsv1.2 --retry 3 -X POST -H 'Content-Type: application/json' --data-binary @- -o "$RESP" \
+        -w '%{http_code}' "${FACETS_TEST_CP_SCHEME:-https}://${CP_HOST}/public/v1/link-aws") || die "could not reach the control plane at $CP_HOST"
     if [[ "$CODE" != 2* ]]; then
         echo "ERROR: control plane rejected the link (HTTP $CODE):" >&2; cat "$RESP" >&2; echo >&2
         echo "The role is in place; fix the issue above and run the same command again." >&2
@@ -276,7 +276,6 @@ confirm "$CP_URL" \
     "attach inline policy ${ROLE_NAME}-Policy ($POLICY_DESC): $(policy_summary "$POLICY_FILE")"
 
 EXTERNAL_ID=$(uuidgen)
-echo "Generated External ID: $EXTERNAL_ID"
 
 TRUST_POLICY=$(trust_policy "$ACCOUNT_ID" "$EXTERNAL_ID" ${TRUSTED[@]+"${TRUSTED[@]}"})
 
@@ -298,7 +297,6 @@ aws iam put-role-policy --role-name "$ROLE_NAME" --policy-name "${ROLE_NAME}-Pol
 
 echo "Policy attached successfully to '$ROLE_NAME'."
 
-echo "externalId: $EXTERNAL_ID"
 echo "iamRole: $ROLE_ARN"
 echo "name: $ROLE_NAME"
 
@@ -310,7 +308,7 @@ jq -cn --arg w "$WEBHOOK_ID" --arg e "$EXTERNAL_ID" --arg r "$ROLE_ARN" --arg n 
         '{payload:({externalId:$e,iamRole:$r,name:$n} + (if $s == "" then {} else {accessScope:$s} end)),webhookId:$w}' |
     curl --fail --silent --show-error --proto '=https' --tlsv1.2 -X POST "https://${CP_URL}/public/v1/link-aws" \
         -H "accept: */*" -H "Content-Type: application/json; charset=utf-8" --data-binary @- \
-    || die "Could not send the role to ${CP_URL}. The role is in place; contact Facets support with the role ARN above."
+    || die "Could not send the role to ${CP_URL}. The role is in place; contact Facets support with the role ARN above. Its external ID is in the role's trust policy: aws iam get-role --role-name '$ROLE_NAME' --query 'Role.AssumeRolePolicyDocument.Statement[0].Condition.StringEquals'"
 echo
 
 echo "Data posted successfully to ${CP_URL}."

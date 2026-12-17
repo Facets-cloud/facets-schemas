@@ -50,7 +50,7 @@ echo '{"projectRoles":["roles/viewer","roles/iam.securityReviewer"],"apis":[],'"
 fail=0
 ok() { grep -qF -- "$1" "$LOG" && echo "ok   $2" || { echo "FAIL $2"; fail=1; }; }
 no() { grep -qF -- "$1" "$LOG" && { echo "FAIL $2"; fail=1; } || echo "ok   $2"; }
-run() { LOG="$T/log"; : > "$LOG"; export LOG PATH="$T/bin:$PATH" CP_SCHEME=http FACETS_ASSUME_YES="${YES-1}"; "$S" "$@" >"$T/out" 2>&1; }
+run() { LOG="$T/log"; : > "$LOG"; export LOG PATH="$T/bin:$PATH" FACETS_TEST_CP_SCHEME=http FACETS_ASSUME_YES="${YES-1}"; "$S" "$@" >"$T/out" 2>&1; }
 
 run cp.example:8080 acme hook1 --grants "$T/full.json"; rc=$?
 [ $rc = 0 ] && echo "ok   full exit 0" || { echo "FAIL full exit $rc"; cat "$T/out"; fail=1; }

@@ -191,7 +191,7 @@ for r in "${ROLES[@]}"; do
 done
 
 # Callback setup
-URL="${CP_SCHEME:-https}://$CP_HOST/public/v1/link-gcp"
+URL="${FACETS_TEST_CP_SCHEME:-https}://$CP_HOST/public/v1/link-gcp"
 if [ "$MODE" = impersonation ]; then
   # Only the control plane's service account may impersonate this SA; no pool or provider.
   iam_retry gcloud iam service-accounts add-iam-policy-binding "$SA_EMAIL" --project "$PROJECT_ID" --role roles/iam.serviceAccountTokenCreator --member "serviceAccount:$IMPERSONATOR" >/dev/null     || die "could not let $IMPERSONATOR impersonate $SA_EMAIL"
@@ -241,7 +241,7 @@ RESP=$(mktemp); trap 'rm -f "$RESP"' EXIT
 # A rejected callback leaves the link usable, so retry while verification fails.
 for attempt in 1 2 3 4 5 6 7 8 9; do
   # No -f: curl drops the response body on an HTTP error with -f, and that body carries the reason.
-  CODE=$(printf '%s' "$BODY" | curl -sS --proto "=${CP_SCHEME:-https}" --tlsv1.2 --retry 3 -X POST -H 'Content-Type: application/json' --data-binary @- -o "$RESP" -w '%{http_code}' "$URL") \
+  CODE=$(printf '%s' "$BODY" | curl -sS --proto "=${FACETS_TEST_CP_SCHEME:-https}" --tlsv1.2 --retry 3 -X POST -H 'Content-Type: application/json' --data-binary @- -o "$RESP" -w '%{http_code}' "$URL") \
     || { echo "ERROR: could not reach the control plane at $CP_HOST" >&2; exit 1; }
   if [[ "$CODE" == 2* || $attempt -eq 9 ]] || ! grep -q "Invalid credentials" "$RESP"; then break; fi
   echo "Waiting for the IAM grant to propagate (attempt $attempt of 9)..."

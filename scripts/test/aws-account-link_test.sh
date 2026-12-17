@@ -38,7 +38,7 @@ echo '{"Version":"2012-10-17"}' > "$T/bad-policy.json"
 fail=0
 ok() { grep -qF -- "$1" "$LOG" && echo "ok   $2" || { echo "FAIL $2"; fail=1; }; }
 no() { grep -qF -- "$1" "$LOG" && { echo "FAIL $2"; fail=1; } || echo "ok   $2"; }
-run() { LOG="$T/log"; : > "$LOG"; export LOG PATH="$T/bin:$PATH" CP_SCHEME=http ATTACHED="$T/attached.json" ECR_POLICY="$ECRP" FACETS_ASSUME_YES="${YES-1}"; bash "$S" "$@" <"${STDIN:-/dev/null}" >"$T/out" 2>&1; }
+run() { LOG="$T/log"; : > "$LOG"; export LOG PATH="$T/bin:$PATH" FACETS_TEST_CP_SCHEME=http ATTACHED="$T/attached.json" ECR_POLICY="$ECRP" FACETS_ASSUME_YES="${YES-1}"; bash "$S" "$@" <"${STDIN:-/dev/null}" >"$T/out" 2>&1; }
 
 run cp.example:8080 acme hook1 111122223333 --policy "$T/policy.json"; rc=$?
 [ $rc = 0 ] && echo "ok   new role exit 0" || { echo "FAIL new role exit $rc"; cat "$T/out"; fail=1; }
@@ -133,6 +133,12 @@ ok "--proto =https --tlsv1.2" "legacy: https only, TLS 1.2+"
 argv_has "externalId" && { echo "FAIL legacy: body in curl argv"; fail=1; } || echo "ok   legacy: body not in curl argv"
 grep '^curl' "$LOG" | grep -qE '<<< \{"payload":\{"externalId":"[0-9A-Fa-f-]{36}","iamRole":"arn:aws:iam::444455556666:role/acme","name":"my-role"\},"webhookId":"64b0c0ffee"\}' \
   && echo "ok   legacy: exact callback body on stdin" || { echo "FAIL legacy body"; grep '^curl' "$LOG"; fail=1; }
+legacy_ext=$(grep -o '"sts:ExternalId":"[^"]*"' "$LOG" | head -1 | cut -d'"' -f4)
+[ -n "$legacy_ext" ] && ! grep -qF "$legacy_ext" "$T/out" && echo "ok   legacy: external id not printed" || { echo "FAIL legacy: external id printed"; fail=1; }
+CURL_FAIL=1 STDIN="$T/mode1" run acme.console.facets.cloud acme hook1 111122223333; rc=$?
+legacy_ext=$(grep -o '"sts:ExternalId":"[^"]*"' "$LOG" | head -1 | cut -d'"' -f4)
+[ $rc != 0 ] && grep -qF "aws iam get-role --role-name 'acme'" "$T/out" && ! grep -qF "$legacy_ext" "$T/out" \
+  && echo "ok   legacy: failed callback says how to read the external id, without printing it" || { echo "FAIL legacy callback failure rc=$rc"; cat "$T/out"; fail=1; }
 
 # Menu choice 3 downloads the container-registry policy over verified TLS, points its
 # trust-edit statement at the created role, and reports the scope; choice 1 does neither.
