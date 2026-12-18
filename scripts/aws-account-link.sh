@@ -161,7 +161,7 @@ validate "$CP_URL" "$ROLE_NAME" "$ACCOUNT_ID" ${TRUSTED[@]+"${TRUSTED[@]}"}
 echo "Select access mode:"
 echo "  1) Write access (default) - Use this to provision environments in AWS using Facets"
 echo "  2) Read-only access - Use this to discover Facets blueprint from existing setup"
-echo "  3) Container registry access - Use this to link an ECR registry (ECR permissions only)"
+echo "  3) Container registry access - Use this to link an ECR registry (list repositories and images only)"
 ACCESS_MODE=""
 read -r -p "Enter choice [1]: " ACCESS_MODE || true
 
@@ -195,15 +195,28 @@ SCOPE=""
 
 if [ "$ACCESS_MODE" = "3" ]; then
     echo ""
-    echo "Container registry access mode selected. Continuing with ECR permissions only..."
+    echo "Container registry access mode selected. Continuing with ECR read/list permissions only..."
     echo ""
     SCOPE=CONTAINER_REGISTRY
-    POLICY_DESC="ECR only, push limited to facets/* repositories"
-    # ponytail: fetched at run time like the reader (verified TLS, --fail); pin it with the reader once scripts are versioned.
-    POLICY_URL="https://facets-cloud.github.io/facets-schemas/scripts/aws-ecr-policy.json"
-    curl --fail --silent --show-error --proto '=https' --tlsv1.2 "$POLICY_URL" > "$POLICY_FILE" \
-        || die "failed to download the container registry policy from $POLICY_URL"
-    jq -e '.Statement | length > 0' "$POLICY_FILE" >/dev/null || die "$POLICY_URL is not an IAM policy"
+    POLICY_DESC="ECR read-only: list repositories and images, no pull or push"
+    # Embedded like the write policy, so it can't change between download and run.
+    # scripts/aws-ecr-policy.json is the same policy, kept for older copies of this script.
+    cat > "$POLICY_FILE" <<'POLICY'
+{
+    "Version": "2012-10-17",
+    "Statement": [
+      {
+        "Action": [
+          "ecr:DescribeRepositories",
+          "ecr:DescribeImages",
+          "ecr:ListImages"
+        ],
+        "Effect": "Allow",
+        "Resource": "*"
+      }
+    ]
+}
+POLICY
 else
     if [ "$ACCESS_MODE" != "1" ]; then
         echo "Invalid choice. Defaulting to write access mode."
@@ -285,13 +298,6 @@ CREATE_ROLE_OUTPUT=$(aws iam create-role --role-name "$ROLE_NAME" --assume-role-
 
 ROLE_ARN=$(echo "$CREATE_ROLE_OUTPUT" | jq -r .Role.Arn)
 echo "Role created successfully: $ROLE_ARN"
-
-# The registry policy may edit only this role's own trust policy.
-if [ "$SCOPE" = CONTAINER_REGISTRY ]; then
-    jq -e --arg arn "$ROLE_ARN" '(.Statement[] | select(.Sid == "SelfTrust") | .Resource) = $arn' "$POLICY_FILE" > "$POLICY_FILE.role" \
-        || die "Failed to prepare the container registry policy."
-    mv "$POLICY_FILE.role" "$POLICY_FILE"
-fi
 
 aws iam put-role-policy --role-name "$ROLE_NAME" --policy-name "${ROLE_NAME}-Policy" --policy-document "file://$POLICY_FILE" \
     || die "Failed to attach policy to IAM role. Ensure you have the necessary permissions."
