@@ -157,6 +157,18 @@ doc_policy=$(awk "/--policy-document '\\{\$/{p=1; print \"{\"; next} p && /^\\}'
 [ "$(echo "$doc_policy" | jq -S .)" = "$(jq -S . "$ECRP")" ] && echo "ok   migration doc inlines the same policy" || { echo "FAIL migration doc policy differs"; fail=1; }
 grep -q SelfTrust "$S" && { echo "FAIL aws-account-link.sh still handles SelfTrust"; fail=1; } || echo "ok   aws-account-link.sh: no SelfTrust step"
 
+# Menu choice 4 attaches the push policy: list everywhere, auth token, push and repo setup on facets/* only.
+echo 4 > "$T/mode4"
+STDIN="$T/mode4" run acme.console.facets.cloud acme hook1 111122223333; rc=$?
+[ $rc = 0 ] && echo "ok   choice 4 exit 0" || { echo "FAIL choice 4 exit $rc"; cat "$T/out"; fail=1; }
+grep '^curl' "$LOG" | grep -qF '"name":"acme","accessScope":"CONTAINER_REGISTRY_PUSH"}' && echo "ok   choice 4 reports the push scope" || { echo "FAIL choice 4 scope"; grep '^curl' "$LOG"; fail=1; }
+grep -q "push to facets/\* repositories, no pull" "$T/out" && echo "ok   choice 4 summary names push" || { echo "FAIL choice 4 summary"; fail=1; }
+P4="$T/attached.json"
+[ "$(jq -c '[.Statement[] | select(.Resource == "*") | .Action] | flatten | sort' "$P4")" = '["ecr:DescribeImages","ecr:DescribeRepositories","ecr:GetAuthorizationToken","ecr:ListImages"]' ] && echo "ok   choice 4: only list and auth token on every repository" || { echo "FAIL choice 4 wildcard actions"; cat "$P4"; fail=1; }
+[ "$(jq -c '[.Statement[] | select(.Resource != "*") | .Resource] | unique' "$P4")" = '["arn:aws:ecr:*:*:repository/facets/*"]' ] && echo "ok   choice 4: write actions only on facets/*" || { echo "FAIL choice 4 resources"; cat "$P4"; fail=1; }
+grep -qiE '"(iam|sts):|GetDownloadUrlForLayer|DeleteRepository|BatchDeleteImage|SetRepositoryPolicy|"ecr:\*"' "$P4" && { echo "FAIL choice 4 grants IAM, pull, delete or ecr:*"; fail=1; } || echo "ok   choice 4: no IAM, layer pull, delete or ecr:*"
+[ "$(jq -c '[.Statement[] | select(.Effect != "Allow" or .Sid != null or .Condition != null or .NotAction != null or .NotResource != null)]' "$P4")" = '[]' ] && echo "ok   choice 4: plain Allow statements only" || { echo "FAIL choice 4 statement shape"; fail=1; }
+
 # Legacy flow now takes --trusted-role too; it lands in the trust policy.
 STDIN="$T/mode1" run acme.console.facets.cloud acme hook1 111122223333 --trusted-role "$R1"; rc=$?
 grep '^aws iam create-role' "$LOG" | grep -qF "\"aws:PrincipalArn\":[\"$R1\"]" && echo "ok   legacy: --trusted-role narrows trust" || { echo "FAIL legacy trusted role rc=$rc"; cat "$T/out"; fail=1; }

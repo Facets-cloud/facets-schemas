@@ -162,6 +162,7 @@ echo "Select access mode:"
 echo "  1) Write access (default) - Use this to provision environments in AWS using Facets"
 echo "  2) Read-only access - Use this to discover Facets blueprint from existing setup"
 echo "  3) Container registry access - Use this to link an ECR registry (list repositories and images only)"
+echo "  4) Container registry access with push - Same as 3, plus push to facets/* repositories"
 ACCESS_MODE=""
 read -r -p "Enter choice [1]: " ACCESS_MODE || true
 
@@ -213,6 +214,45 @@ if [ "$ACCESS_MODE" = "3" ]; then
         ],
         "Effect": "Allow",
         "Resource": "*"
+      }
+    ]
+}
+POLICY
+elif [ "$ACCESS_MODE" = "4" ]; then
+    echo ""
+    echo "Container registry access with push selected. Continuing with ECR list permissions and push to facets/* only..."
+    echo ""
+    SCOPE=CONTAINER_REGISTRY_PUSH
+    POLICY_DESC="ECR list repositories and images, push to facets/* repositories, no pull"
+    cat > "$POLICY_FILE" <<'POLICY'
+{
+    "Version": "2012-10-17",
+    "Statement": [
+      {
+        "Action": [
+          "ecr:DescribeRepositories",
+          "ecr:DescribeImages",
+          "ecr:ListImages",
+          "ecr:GetAuthorizationToken"
+        ],
+        "Effect": "Allow",
+        "Resource": "*"
+      },
+      {
+        "Action": [
+          "ecr:CreateRepository",
+          "ecr:PutImageTagMutability",
+          "ecr:GetLifecyclePolicy",
+          "ecr:PutLifecyclePolicy",
+          "ecr:BatchCheckLayerAvailability",
+          "ecr:InitiateLayerUpload",
+          "ecr:UploadLayerPart",
+          "ecr:CompleteLayerUpload",
+          "ecr:PutImage",
+          "ecr:BatchGetImage"
+        ],
+        "Effect": "Allow",
+        "Resource": "arn:aws:ecr:*:*:repository/facets/*"
       }
     ]
 }
