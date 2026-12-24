@@ -163,6 +163,7 @@ STDIN="$T/mode4" run acme.console.facets.cloud acme hook1 111122223333; rc=$?
 [ $rc = 0 ] && echo "ok   choice 4 exit 0" || { echo "FAIL choice 4 exit $rc"; cat "$T/out"; fail=1; }
 grep '^curl' "$LOG" | grep -qF '"name":"acme","accessScope":"CONTAINER_REGISTRY_PUSH"}' && echo "ok   choice 4 reports the push scope" || { echo "FAIL choice 4 scope"; grep '^curl' "$LOG"; fail=1; }
 grep -q "push to facets/\* repositories, no pull" "$T/out" && echo "ok   choice 4 summary names push" || { echo "FAIL choice 4 summary"; fail=1; }
+grep -qF "14 allowed actions (4 on all resources; 10 on arn:aws:ecr:*:*:repository/facets/*)" "$T/out" && echo "ok   choice 4 summary scopes the writes to facets/*" || { echo "FAIL choice 4 summary resources"; grep "allowed actions" "$T/out"; fail=1; }
 P4="$T/attached.json"
 [ "$(jq -c '[.Statement[] | select(.Resource == "*") | .Action] | flatten | sort' "$P4")" = '["ecr:DescribeImages","ecr:DescribeRepositories","ecr:GetAuthorizationToken","ecr:ListImages"]' ] && echo "ok   choice 4: only list and auth token on every repository" || { echo "FAIL choice 4 wildcard actions"; cat "$P4"; fail=1; }
 [ "$(jq -c '[.Statement[] | select(.Resource != "*") | .Resource] | unique' "$P4")" = '["arn:aws:ecr:*:*:repository/facets/*"]' ] && echo "ok   choice 4: write actions only on facets/*" || { echo "FAIL choice 4 resources"; cat "$P4"; fail=1; }

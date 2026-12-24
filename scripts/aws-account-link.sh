@@ -42,8 +42,11 @@ confirm() {
 
 # policy_summary <policy file>: one line naming what the policy allows.
 policy_summary() {
-    jq -r '[.Statement[] | select(.Effect == "Allow") | [.Action] | flatten[]] | unique
-        | "\(length) allowed actions on all resources: \(.[0:8] | join(", "))\(if length > 8 then ", ..." else "" end)"' "$1"
+    jq -r '[.Statement[] | select(.Effect == "Allow")] as $s
+        | ([$s[] | [.Action] | flatten[]] | unique) as $a
+        | ([$s[] | {r: ([.Resource] | flatten | join(", ")), n: ([.Action] | flatten | length)}]
+            | group_by(.r) | map("\(map(.n) | add) on \(if .[0].r == "*" then "all resources" else .[0].r end)")) as $on
+        | "\($a | length) allowed actions \(if $on == ["\($a | length) on all resources"] then "on all resources" else "(" + ($on | join("; ")) + ")" end): \($a[0:8] | join(", "))\(if ($a | length) > 8 then ", ..." else "" end)"' "$1"
 }
 # trust_policy <facets account> <external id> <trusted role ARN>...
 trust_policy() {
