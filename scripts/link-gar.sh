@@ -199,7 +199,7 @@ keyless() {
     confirm "$host" \
         "use Artifact Registry repository $uri" \
         "${plan[@]}" \
-        "in GCP project $PROJECT_ID: enable the Artifact Registry and IAM APIs, create service account $id (or reuse it) and let it read that repository only (roles/artifactregistry.reader)" \
+        "in GCP project $PROJECT_ID: enable the Artifact Registry and IAM APIs, create service account $id (or reuse it) and grant it read on that repository (roles/artifactregistry.reader). It can also read any other repository there that is open to all service accounts of the project" \
         "let that service account be used only by $trust ($trust_role); no key is created"
 
     # Pull access first: when it fails on a move, nothing else has changed.
