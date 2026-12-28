@@ -5,6 +5,8 @@
 #    facets-<name> trusts only the Kubernetes service accounts in k8sSubjects (the tenant's release pods).
 #  - grants has impersonatorServiceAccount (GCP-hosted control plane): that service account impersonates
 #    facets-<name> (roles/iam.serviceAccountTokenCreator on it); no pool or provider.
+# When grants has a praxis block, a second service account praxis-<name> gets only that block's
+# roles and is trusted the same way.
 # Usage: bash gcp-wif-link.sh <CP_HOST> '<ACCOUNT_NAME>' <WEBHOOK_ID> --grants grants.json [--project <id>] [--yes]
 # Before changing anything the script shows what it will do and asks for a typed "yes";
 # --yes (or FACETS_ASSUME_YES=1) skips that prompt.
@@ -74,13 +76,17 @@ if command -v python3 >/dev/null 2>&1; then
   # jlist <key>: one array element per line; jstr <key>: string or empty
   jlist() { python3 -c 'import json,sys;[print(x) for x in json.load(open(sys.argv[1])).get(sys.argv[2]) or []]' "$GRANTS" "$1"; }
   jstr() { python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get(sys.argv[2]) or "")' "$GRANTS" "$1"; }
-  jbody_imp() { python3 -c 'import json,sys;k=["name","project","projectNumber","serviceAccountEmail","impersonatorServiceAccount"];v=sys.argv[1:];print(json.dumps({"webhookId":v[0],"payload":dict([("authType","IMPERSONATION")]+list(zip(k,v[1:])))},separators=(",",":")))' "$@"; }
-  jbody() { python3 -c 'import json,sys;k=["webhookId","name","project","projectNumber","serviceAccountEmail","workloadIdentityPool","workloadIdentityProvider"];v=sys.argv[1:];print(json.dumps({"webhookId":v[0],"payload":dict([("authType","WORKLOAD_IDENTITY")]+list(zip(k[1:],v[1:])))},separators=(",",":")))' "$@"; }
+  # jpraxis: "yes" when there is a praxis block, then one of its roles per line
+  jpraxis() { python3 -c 'import json,sys;p=json.load(open(sys.argv[1])).get("praxis");p is None or [print(x) for x in ["yes"]+(p.get("projectRoles") or [])]' "$GRANTS"; }
+  # The last argument of jbody and jbody_imp, the Praxis service account, is optional.
+  jbody_imp() { python3 -c 'import json,sys;k=["name","project","projectNumber","serviceAccountEmail","impersonatorServiceAccount","praxisServiceAccountEmail"];v=sys.argv[1:];print(json.dumps({"webhookId":v[0],"payload":dict([("authType","IMPERSONATION")]+list(zip(k,v[1:])))},separators=(",",":")))' "$@"; }
+  jbody() { python3 -c 'import json,sys;k=["webhookId","name","project","projectNumber","serviceAccountEmail","workloadIdentityPool","workloadIdentityProvider","praxisServiceAccountEmail"];v=sys.argv[1:];print(json.dumps({"webhookId":v[0],"payload":dict([("authType","WORKLOAD_IDENTITY")]+list(zip(k[1:],v[1:])))},separators=(",",":")))' "$@"; }
 elif command -v jq >/dev/null 2>&1; then
   jlist() { jq -r --arg k "$1" '.[$k] // [] | .[]' "$GRANTS"; }
   jstr() { jq -r --arg k "$1" '.[$k] // ""' "$GRANTS"; }
-  jbody_imp() { jq -nc --args '{webhookId:$ARGS.positional[0],payload:{authType:"IMPERSONATION",name:$ARGS.positional[1],project:$ARGS.positional[2],projectNumber:$ARGS.positional[3],serviceAccountEmail:$ARGS.positional[4],impersonatorServiceAccount:$ARGS.positional[5]}}' "$@"; }
-  jbody() { jq -nc --args '{webhookId:$ARGS.positional[0],payload:{authType:"WORKLOAD_IDENTITY",name:$ARGS.positional[1],project:$ARGS.positional[2],projectNumber:$ARGS.positional[3],serviceAccountEmail:$ARGS.positional[4],workloadIdentityPool:$ARGS.positional[5],workloadIdentityProvider:$ARGS.positional[6]}}' "$@"; }
+  jpraxis() { jq -r '.praxis // empty | "yes", (.projectRoles // [] | .[])' "$GRANTS"; }
+  jbody_imp() { jq -nc --args '{webhookId:$ARGS.positional[0],payload:{authType:"IMPERSONATION",name:$ARGS.positional[1],project:$ARGS.positional[2],projectNumber:$ARGS.positional[3],serviceAccountEmail:$ARGS.positional[4],impersonatorServiceAccount:$ARGS.positional[5]}} | if $ARGS.positional[6] then .payload.praxisServiceAccountEmail=$ARGS.positional[6] else . end' "$@"; }
+  jbody() { jq -nc --args '{webhookId:$ARGS.positional[0],payload:{authType:"WORKLOAD_IDENTITY",name:$ARGS.positional[1],project:$ARGS.positional[2],projectNumber:$ARGS.positional[3],serviceAccountEmail:$ARGS.positional[4],workloadIdentityPool:$ARGS.positional[5],workloadIdentityProvider:$ARGS.positional[6]}} | if $ARGS.positional[7] then .payload.praxisServiceAccountEmail=$ARGS.positional[7] else . end' "$@"; }
 else
   die "python3 or jq is required"
 fi
@@ -111,6 +117,15 @@ else
 fi
 ROLES=(); while IFS= read -r l; do ROLES+=("$l"); done < <(jlist projectRoles)
 APIS=();  while IFS= read -r l; do APIS+=("$l");  done < <(jlist apis)
+PRAXIS=$(jpraxis) || die "invalid praxis block in grants"
+PRAXIS_ROLES=()
+if [ -n "$PRAXIS" ]; then
+  while IFS= read -r l; do
+    [[ "$l" =~ ^roles/[A-Za-z0-9._]+$ ]] || die "invalid praxis role in grants: $l"
+    PRAXIS_ROLES+=("$l")
+  done < <(printf '%s\n' "$PRAXIS" | tail -n +2)
+  [ "${#PRAXIS_ROLES[@]}" -gt 0 ] || die "praxis block in grants has no projectRoles"
+fi
 
 # Project: --project wins; otherwise ask, defaulting to the shell's current project.
 # Answers come from the terminal (FACETS_PROMPT_IN overrides it for tests).
@@ -152,10 +167,23 @@ if [ "$MODE" = impersonation ]; then
 else
   TRUST="only the Kubernetes service accounts ${SUBJECTS[*]} of the cluster with OIDC issuer $ISSUER (workload identity pool facets-cp-pool)"
 fi
+# Service account ids: 6-30 chars, lowercase, no trailing hyphen.
+SA_ID=$(printf 'facets-%s' "$ACCOUNT_NAME" | cut -c1-30)
+SA_ID=${SA_ID%-}
+PRAXIS_ID=""; PRAXIS_EMAIL=""; PRAXIS_PLAN=()
+if [ -n "$PRAXIS" ]; then
+  PRAXIS_ID=$(printf 'praxis-%s' "$ACCOUNT_NAME" | cut -c1-30)
+  PRAXIS_ID=${PRAXIS_ID%-}
+  PRAXIS_EMAIL="$PRAXIS_ID@$PROJECT_ID.iam.gserviceaccount.com"
+  [ "$PRAXIS_EMAIL" != "$IMPERSONATOR" ] || die "account name '$ACCOUNT_NAME' maps to $PRAXIS_EMAIL, the control plane's own service account; pick another name"
+  PRAXIS_PLAN=("create a second service account $PRAXIS_ID (or reuse it) for Praxis, used by the same identities; no keys are created"
+    "grant $PRAXIS_ID ${#PRAXIS_ROLES[@]} project role(s): ${PRAXIS_ROLES[*]}")
+fi
 confirm "$CP_HOST" \
   "in GCP project $PROJECT_ID: enable ${#APIS[@]} APIs and the IAM APIs, create service account facets-$ACCOUNT_NAME (or reuse it)" \
   "grant it ${#ROLES[@]} project role(s): ${ROLES[*]-none}" \
-  "let it be used by $TRUST; no keys are created"
+  "let it be used by $TRUST; no keys are created" \
+  ${PRAXIS_PLAN[@]+"${PRAXIS_PLAN[@]}"}
 
 # APIs
 if [ "${#APIS[@]}" -gt 0 ]; then
@@ -171,9 +199,7 @@ else
   gcloud services enable iam.googleapis.com iamcredentials.googleapis.com --project "$PROJECT_ID"
 fi
 
-# Service account (id: 6-30 chars, lowercase, no trailing hyphen)
-SA_ID=$(printf 'facets-%s' "$ACCOUNT_NAME" | cut -c1-30)
-SA_ID=${SA_ID%-}
+# Service account
 SA_EMAIL="$SA_ID@$PROJECT_ID.iam.gserviceaccount.com"
 # Same-project linking (the control plane's own project) is supported, but the account
 # name must not resolve to the control plane's impersonator: that SA would be reused and
@@ -190,12 +216,26 @@ for r in "${ROLES[@]}"; do
   iam_retry gcloud projects add-iam-policy-binding "$PROJECT_ID" --member "serviceAccount:$SA_EMAIL" --role "$r" --condition=None >/dev/null || die "could not grant $r to $SA_EMAIL"
 done
 
+if [ -n "$PRAXIS" ]; then
+  if gcloud iam service-accounts describe "$PRAXIS_EMAIL" --project "$PROJECT_ID" >/dev/null 2>&1; then
+    echo "Service account exists: $PRAXIS_EMAIL"
+  else
+    gcloud iam service-accounts create "$PRAXIS_ID" --display-name "Praxis $ACCOUNT_NAME" --project "$PROJECT_ID"
+  fi
+  for r in "${PRAXIS_ROLES[@]}"; do
+    iam_retry gcloud projects add-iam-policy-binding "$PROJECT_ID" --member "serviceAccount:$PRAXIS_EMAIL" --role "$r" --condition=None >/dev/null || die "could not grant $r to $PRAXIS_EMAIL"
+  done
+fi
+
 # Callback setup
 URL="${CP_SCHEME:-https}://$CP_HOST/public/v1/link-gcp"
 if [ "$MODE" = impersonation ]; then
   # Only the control plane's service account may impersonate this SA; no pool or provider.
   iam_retry gcloud iam service-accounts add-iam-policy-binding "$SA_EMAIL" --project "$PROJECT_ID" --role roles/iam.serviceAccountTokenCreator --member "serviceAccount:$IMPERSONATOR" >/dev/null     || die "could not let $IMPERSONATOR impersonate $SA_EMAIL"
-  BODY=$(jbody_imp "$WEBHOOK_ID" "$ACCOUNT_NAME" "$PROJECT_ID" "$PROJECT_NUMBER" "$SA_EMAIL" "$IMPERSONATOR")
+  if [ -n "$PRAXIS" ]; then
+    iam_retry gcloud iam service-accounts add-iam-policy-binding "$PRAXIS_EMAIL" --project "$PROJECT_ID" --role roles/iam.serviceAccountTokenCreator --member "serviceAccount:$IMPERSONATOR" >/dev/null || die "could not let $IMPERSONATOR impersonate $PRAXIS_EMAIL"
+  fi
+  BODY=$(jbody_imp "$WEBHOOK_ID" "$ACCOUNT_NAME" "$PROJECT_ID" "$PROJECT_NUMBER" "$SA_EMAIL" "$IMPERSONATOR" ${PRAXIS_EMAIL:+"$PRAXIS_EMAIL"})
   SUMMARY="impersonation mode, service account $SA_EMAIL (impersonated by $IMPERSONATOR), ${#ROLES[@]} roles, ${#APIS[@]} APIs."
 else
 # Pool + this cluster's OIDC provider (one provider per Facets cluster, so links from
@@ -228,9 +268,12 @@ done < <(gcloud iam service-accounts get-iam-policy "$SA_EMAIL" --project "$PROJ
 for sub in "${SUBJECTS[@]}"; do
   MEMBER="principal://$POOL_PATH/subject/$sub"
   iam_retry gcloud iam service-accounts add-iam-policy-binding "$SA_EMAIL" --project "$PROJECT_ID"     --role roles/iam.workloadIdentityUser --member "$MEMBER" >/dev/null || die "could not bind $MEMBER on $SA_EMAIL"
+  if [ -n "$PRAXIS" ]; then
+    iam_retry gcloud iam service-accounts add-iam-policy-binding "$PRAXIS_EMAIL" --project "$PROJECT_ID" --role roles/iam.workloadIdentityUser --member "$MEMBER" >/dev/null || die "could not bind $MEMBER on $PRAXIS_EMAIL"
+  fi
 done
 
-BODY=$(jbody "$WEBHOOK_ID" "$ACCOUNT_NAME" "$PROJECT_ID" "$PROJECT_NUMBER" "$SA_EMAIL" "$POOL" "$PROVIDER")
+BODY=$(jbody "$WEBHOOK_ID" "$ACCOUNT_NAME" "$PROJECT_ID" "$PROJECT_NUMBER" "$SA_EMAIL" "$POOL" "$PROVIDER" ${PRAXIS_EMAIL:+"$PRAXIS_EMAIL"})
 SUMMARY="WIF mode, service account $SA_EMAIL, pool $POOL, provider $PROVIDER (trusts ${SUBJECTS[*]}), ${#ROLES[@]} roles, ${#APIS[@]} APIs."
 fi
 
@@ -253,3 +296,4 @@ if [[ "$CODE" != 2* ]]; then
   exit 1
 fi
 echo "Linked '$ACCOUNT_NAME': $SUMMARY"
+if [ -n "$PRAXIS" ]; then echo "Praxis uses its own service account $PRAXIS_EMAIL, ${#PRAXIS_ROLES[@]} roles."; fi
