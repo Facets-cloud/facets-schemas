@@ -9,6 +9,11 @@ cat > "$T/bin/aws" <<'STUB'
 #!/usr/bin/env bash
 echo "aws $*" >> "$LOG"
 case "$*" in
+  "iam get-role --role-name praxis-"*) [ -n "${PEXISTS:-}" ] && echo '{"Role":{"Arn":"arn:aws:iam::444455556666:role/praxis-acme"}}' && exit 0; exit 254 ;;
+  "iam list-role-tags --role-name praxis-"*) echo "{\"Tags\":[{\"Key\":\"facets-setup-link\",\"Value\":\"${POWNER:-}\"}]}" ;;
+  "iam create-role --role-name praxis-"*) echo "{\"Role\":{\"Arn\":\"arn:${PART:-aws}:iam::444455556666:role/$4\"}}" ;;
+  "iam put-role-policy --role-name praxis-"*) [ -z "${DENY_FAIL:-}" ] || exit 254 ;;
+  "iam attach-role-policy"*) [ -z "${ATTACH_FAIL:-}" ] || exit 254 ;;
   "iam get-role"*) [ -n "${EXISTS:-}" ] && echo '{"Role":{"Arn":"arn:aws:iam::444455556666:role/acme"}}' && exit 0; exit 254 ;;
   "iam list-role-tags"*) echo "{\"Tags\":[{\"Key\":\"facets-setup-link\",\"Value\":\"${OWNER:-}\"}]}" ;;
   "iam create-role"*) echo '{"Role":{"Arn":"arn:aws:iam::444455556666:role/acme"}}' ;;
@@ -92,6 +97,53 @@ for bad in "--trusted-role arn:aws:iam::999999999999:role/x" "--trusted-role arn
   eval "run cp.example acme hook1 111122223333 --policy $T/policy.json $bad"; rc=$?
   [ $rc != 0 ] && ! grep -q '^aws iam' "$LOG" && ! grep -q '^curl' "$LOG" && echo "ok   bad trusted role refused before any change: $bad" || { echo "FAIL bad trusted role: $bad"; fail=1; }
 done
+
+# --praxis-trusted-role adds a second, read-only role that only Praxis's roles can assume.
+no "praxis" "without the flag: nothing about Praxis"
+P1=arn:aws:iam::999988887777:role/example-praxis
+prax() { run cp.example acme hook1 111122223333 --policy "$T/policy.json" --trusted-role "$R1" --praxis-trusted-role "$P1" "$@"; }
+t() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; cat "$T/out" "$LOG"; fail=1; fi; }
+line() { grep -nF -- "$1" "$LOG" | head -1 | cut -d: -f1; }
+prax --praxis-trusted-role "$P1"; rc=$?
+t "praxis: exit 0" '[ $rc = 0 ]'
+PCREATE=$(grep '^aws iam create-role --role-name praxis-acme ' "$LOG"); MCREATE=$(grep '^aws iam create-role --role-name acme ' "$LOG")
+PTRUST=$(echo "$PCREATE" | grep -o '{"Version".*}]}'); MTRUST=$(echo "$MCREATE" | grep -o '{"Version".*}]}')
+PEXT=$(echo "$PTRUST" | jq -r '.Statement[0].Condition.StringEquals["sts:ExternalId"]'); MEXT=$(echo "$MTRUST" | jq -r '.Statement[0].Condition.StringEquals["sts:ExternalId"]')
+WANT='{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":["arn:aws:iam::999988887777:root"]},"Action":"sts:AssumeRole","Condition":{"StringEquals":{"sts:ExternalId":"'$PEXT'","aws:PrincipalArn":["'$P1'"]}}}]}'
+t "praxis: trust is exactly Praxis's role, in its own account, with an external id" '[ "$PTRUST" = "$WANT" ]'
+t "praxis: main role does not trust Praxis" '[ -n "$MTRUST" ] && ! echo "$MTRUST" | grep -qE "999988887777|praxis"'
+t "praxis: external ids differ" '[ ${#PEXT} = 36 ] && [ "$PEXT" != "$MEXT" ]'
+t "praxis: role tagged with the link" 'echo "$PCREATE" | grep -qF "Key=facets-setup-link,Value=hook1"'
+DENY=$(grep '^aws iam put-role-policy --role-name praxis-acme ' "$LOG" | sed 's/.*--policy-document //')
+t "praxis: inline policy only denies the four Parameter Store reads" '[ "$(echo "$DENY" | jq -c .Statement)" = "[{\"Effect\":\"Deny\",\"Action\":[\"ssm:GetParameter\",\"ssm:GetParameters\",\"ssm:GetParametersByPath\",\"ssm:GetParameterHistory\"],\"Resource\":\"*\"}]" ]'
+t "praxis: deny is attached before ReadOnlyAccess" '[ "$(line "put-role-policy --role-name praxis-acme")" -lt "$(line "attach-role-policy --role-name praxis-acme --policy-arn arn:aws:iam::aws:policy/ReadOnlyAccess")" ]'
+t "praxis: one managed policy, none on the main role" '[ "$(grep -c attach-role-policy "$LOG")" = 1 ]'
+t "praxis: exact callback body" 'grep "^curl" "$LOG" | sed "s/.* <<< //" | jq -e --arg m "$MEXT" --arg p "$PEXT" ". == {webhookId:\"hook1\",payload:{externalId:\$m,iamRole:\"arn:aws:iam::444455556666:role/acme\",name:\"acme\",praxisIamRole:\"arn:aws:iam::444455556666:role/praxis-acme\",praxisExternalId:\$p}}" >/dev/null'
+YES=0 FACETS_PROMPT_IN="$T/none" prax
+t "praxis: plan lists the role, the deny and ReadOnlyAccess, and nothing changes unconfirmed" 'grep -q "second IAM role praxis-acme" "$T/out" && grep -q "denies reading Parameter Store values" "$T/out" && grep -q "managed policy ReadOnlyAccess" "$T/out" && ! grep -qE "create-role|put-role|attach-role|^curl" "$LOG"'
+DENY_FAIL=1 prax; rc=$?
+t "praxis: a failed deny stops before ReadOnlyAccess and the callback" '[ $rc != 0 ] && grep -q "could not block Parameter Store" "$T/out" && ! grep -qE "attach-role-policy|^curl" "$LOG"'
+ATTACH_FAIL=1 prax; rc=$?
+t "praxis: a failed ReadOnlyAccess sends no callback" '[ $rc != 0 ] && grep -q "could not attach ReadOnlyAccess" "$T/out" && ! grep -q "^curl" "$LOG"'
+EXISTS=1 OWNER=hook1 PEXISTS=1 POWNER=hook1 prax; rc=$?
+t "praxis: rerun updates both roles" '[ $rc = 0 ] && ! grep -q create-role "$LOG" && grep -q "update-assume-role-policy --role-name praxis-acme" "$LOG" && [ "$(line "put-role-policy --role-name praxis-acme")" -lt "$(line attach-role-policy)" ]'
+PEXISTS=1 POWNER=other prax; rc=$?
+t "praxis: a praxis role from elsewhere is refused before any change" '[ $rc != 0 ] && grep -q "praxis-acme already exists" "$T/out" && ! grep -qE "create-role|update-assume|put-role|attach-role|^curl" "$LOG"'
+PART=aws-us-gov prax
+t "praxis: managed policy follows the partition" 'grep -qF "arn:aws-us-gov:iam::aws:policy/ReadOnlyAccess" "$LOG"'
+LONG=$(printf 'a%.0s' $(seq 64))
+run cp.example "$LONG" hook1 111122223333 --policy "$T/policy.json" --trusted-role "$R1" --praxis-trusted-role "$P1"; rc=$?
+t "praxis: a long name is cut to 64 characters" '[ $rc = 0 ] && grep -qE "create-role --role-name praxis-a{57} " "$LOG"'
+LONG=$(printf 'praxis-%.0s' $(seq 10) | cut -c1-64)
+run cp.example "$LONG" hook1 111122223333 --policy "$T/policy.json" --trusted-role "$R1" --praxis-trusted-role "$P1"; rc=$?
+t "praxis: never the main role's own name" '[ $rc != 0 ] && ! grep -q "^aws iam" "$LOG"'
+for bad in "--praxis-trusted-role $P1" "--trusted-role $R1 --praxis-trusted-role $R1" "--trusted-role $R1 --praxis-trusted-role arn:aws:iam::999988887777:root" "--trusted-role $R1 --praxis-trusted-role"; do
+  run cp.example acme hook1 111122223333 --policy "$T/policy.json" $bad; rc=$?
+  t "praxis: refused before any change: $bad" '[ $rc != 0 ] && ! grep -qE "^aws iam|^curl" "$LOG"'
+done
+echo 1 > "$T/mode1"
+POLICY_FILE="$T/policy.json" STDIN="$T/mode1" run cp.example acme hook1 111122223333 --praxis-trusted-role "$P1"; rc=$?
+t "praxis: only on setup links" '[ $rc != 0 ] && grep -q "unexpected argument: --praxis-trusted-role" "$T/out" && ! grep -q "^aws iam" "$LOG"'
 
 # The original 4-argument flow keeps its usage line and still rejects a wrong argument count.
 run a b c; rc=$?
