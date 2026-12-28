@@ -192,4 +192,78 @@ YES=0 run evil-cp.attacker.example acme hook1 --grants "$T/full.json" --project 
 no " -d " "callback body not in curl argv"
 ok "--proto =http --tlsv1.2" "curl pinned to the scheme and TLS 1.2+"
 
+# Praxis block: a second, read-only service account trusted like the main one.
+PX='"praxis":{"projectRoles":["roles/viewer","roles/container.viewer"]}'
+for m in full imp; do python3 -c "import json;d=json.load(open('$T/$m.json'));d.update(json.loads('{$PX}'));print(json.dumps(d))" > "$T/$m-px.json"; done
+# Without a block nothing about Praxis is run, sent or shown.
+for m in full imp; do
+  run cp.example acme hook1 --grants "$T/$m.json"
+  ! grep -qi praxis "$LOG" "$T/out" && echo "ok   $m: no praxis block, no trace of it" || { echo "FAIL $m leaks praxis"; fail=1; }
+  cp "$LOG" "$T/$m.base"
+done
+P=praxis-acme@my-proj.iam.gserviceaccount.com
+POOLP=principal://iam.googleapis.com/projects/123456/locations/global/workloadIdentityPools/facets-cp-pool/subject
+# px_common <mode>: what both modes must do.
+px_common() {
+  ok "service-accounts create praxis-acme" "$1 praxis: SA created"
+  [ "$(grep "member serviceAccount:$P" "$LOG" | grep -o 'role roles/[A-Za-z.]*' | tr '\n' ' ')" = "role roles/viewer role roles/container.viewer " ] && echo "ok   $1 praxis: only its own roles" || { echo "FAIL $1 praxis roles"; fail=1; }
+  no "keys create" "$1 praxis: no key"
+  # Apart from the Praxis lines and the callback, the run is the one without the block.
+  diff <(grep -v '^curl' "$T/$1.base") <(grep -v '^curl' "$LOG" | grep -v praxis-acme) >/dev/null && echo "ok   $1 praxis: main account steps unchanged" || { echo "FAIL $1 praxis changed the main steps"; fail=1; }
+}
+run cp.example acme hook1 --grants "$T/full-px.json"; rc=$?
+[ $rc = 0 ] || { echo "FAIL wif praxis exit $rc"; cat "$T/out"; fail=1; }
+px_common full
+for ns in default facets; do ok "add-iam-policy-binding $P --project my-proj --role roles/iam.workloadIdentityUser --member $POOLP/system:serviceaccount:$ns:release-pod-sa-1234" "full praxis: $ns release SA trusted"; done
+[ "$(grep -c 'pools create' "$LOG")" = 1 ] && echo "ok   full praxis: no second pool" || { echo "FAIL second pool"; fail=1; }
+WIFBODY='<<< {"webhookId":"hook1","payload":{"authType":"WORKLOAD_IDENTITY","name":"acme","project":"my-proj","projectNumber":"123456","serviceAccountEmail":"facets-acme@my-proj.iam.gserviceaccount.com","workloadIdentityPool":"facets-cp-pool","workloadIdentityProvider":"facets-k8s-0123456789ab"'
+IMPBODY='<<< {"webhookId":"hook1","payload":{"authType":"IMPERSONATION","name":"acme","project":"my-proj","projectNumber":"123456","serviceAccountEmail":"facets-acme@my-proj.iam.gserviceaccount.com","impersonatorServiceAccount":"facets-root-sa@cp-proj.iam.gserviceaccount.com"'
+ok "$WIFBODY,\"praxisServiceAccountEmail\":\"$P\"}}" "full praxis: exact POST body"
+run cp.example acme hook1 --grants "$T/imp-px.json"; rc=$?
+[ $rc = 0 ] || { echo "FAIL imp praxis exit $rc"; cat "$T/out"; fail=1; }
+px_common imp
+ok "add-iam-policy-binding $P --project my-proj --role roles/iam.serviceAccountTokenCreator --member serviceAccount:facets-root-sa@cp-proj.iam.gserviceaccount.com" "imp praxis: same impersonator trusted"
+ok "$IMPBODY,\"praxisServiceAccountEmail\":\"$P\"}}" "imp praxis: exact POST body"
+
+EXISTS=1 run cp.example acme hook1 --grants "$T/full-px.json"
+no "service-accounts create" "praxis rerun: SA not recreated"
+
+# The plan lists the second account and its roles before anything changes.
+YES=0 FACETS_PROMPT_IN="$T/no" run cp.example acme hook1 --grants "$T/full-px.json" --project my-proj; rc=$?
+[ $rc != 0 ] && grep -q 'second service account praxis-acme' "$T/out" && grep -q 'grant praxis-acme 2 project role(s): roles/viewer roles/container.viewer' "$T/out" \
+  && ! grep -qE 'services enable|service-accounts create|^curl' "$LOG" && echo "ok   praxis: plan shown, aborted, nothing changed" || { echo "FAIL praxis plan rc=$rc"; cat "$T/out"; fail=1; }
+
+# Exactly two more plan lines than without the block, nothing else.
+plan() { YES=0 FACETS_PROMPT_IN="$T/no" run cp.example acme hook1 --grants "$1" --project my-proj; cat "$T/out"; }
+plan "$T/full.json" > "$T/plan"; plan "$T/full-px.json" > "$T/plan-px"
+[ "$(diff "$T/plan" "$T/plan-px" | grep -c '^[<>]')" = 2 ] && [ "$(diff "$T/plan" "$T/plan-px" | grep -c '^> .*praxis-acme')" = 2 ] \
+  && echo "ok   praxis: plan gains exactly its two lines" || { echo "FAIL praxis plan lines"; diff "$T/plan" "$T/plan-px"; fail=1; }
+
+# Same 30-character rule as facets-<name>.
+run cp.example abcdefghijklmnopqrstuv-xyz hook1 --grants "$T/full-px.json"
+ok "service-accounts create praxis-abcdefghijklmnopqrstuv --" "praxis: id cut to 30 characters, no trailing hyphen"
+
+for bad in '{}' '{"projectRoles":[]}' '{"projectRoles":["owner"]}' '{"projectRoles":["roles/viewer --x"]}' '"x"'; do
+  python3 -c "import json,sys;d=json.load(open('$T/full.json'));d['praxis']=json.loads(sys.argv[1]);print(json.dumps(d))" "$bad" > "$T/bad.json"
+  run cp.example acme hook1 --grants "$T/bad.json"; rc=$?
+  [ $rc != 0 ] && ! grep -qE 'services enable|service-accounts create|^curl' "$LOG" && echo "ok   bad praxis block refused before any change: $bad" || { echo "FAIL bad praxis $bad rc=$rc"; cat "$T/out"; fail=1; }
+done
+echo '{"projectRoles":["roles/owner"],"apis":[],"impersonatorServiceAccount":"praxis-cp@my-proj.iam.gserviceaccount.com",'"$PX"'}' > "$T/pxsame.json"
+run cp.example cp hook1 --grants "$T/pxsame.json"; rc=$?
+[ $rc != 0 ] && grep -q "control plane's own service account" "$T/out" && ! grep -q 'service-accounts create' "$LOG" && echo "ok   praxis: impersonator name refused before any change" || { echo "FAIL praxis collision rc=$rc"; fail=1; }
+
+# The jq fallback (no python3) sends the same bodies, with and without the block.
+if command -v jq >/dev/null 2>&1; then
+  mkdir "$T/nopy"
+  for c in bash env cat cut grep mktemp printf rm tail jq dirname; do p=$(command -v "$c") && [ -x "$p" ] && ln -s "$p" "$T/nopy/$c"; done
+  for m in full imp; do for px in "" -px; do
+    LOG="$T/log"; : > "$LOG"
+    LOG="$LOG" PATH="$T/bin:$T/nopy" CP_SCHEME=http FACETS_ASSUME_YES=1 "$(command -v bash)" "$S" cp.example acme hook1 --grants "$T/$m$px.json" > "$T/out" 2>&1; rc=$?
+    [ $m = full ] && want=$WIFBODY || want=$IMPBODY
+    [ -n "$px" ] && want="$want,\"praxisServiceAccountEmail\":\"$P\"}}" || want="$want}}"
+    [ $rc = 0 ] || { echo "FAIL jq $m$px rc=$rc"; cat "$T/out"; fail=1; }
+    ok "$want" "jq $m$px: exact POST body"
+  done; done
+fi
+
 exit $fail
