@@ -6,6 +6,9 @@
 #   aws-account-link.sh <CP_HOST> <NAME> <WEBHOOK_ID> <FACETS_ACCOUNT_ID> [--trusted-role <role ARN>]... [--yes]
 # Each --trusted-role limits the trust to that Facets role (aws:PrincipalArn), so
 # other roles in the Facets account can't assume this one even with the external ID.
+# On a setup link, each --praxis-trusted-role <role ARN> is a role Praxis runs as. Those roles
+# get a second role, praxis-<NAME>, with ReadOnlyAccess minus Parameter Store values and its
+# own external ID; the main role is not shared with them, so --trusted-role is required too.
 # Before changing anything the script shows what it will do and asks for a typed "yes";
 # --yes (or FACETS_ASSUME_YES=1) skips that prompt.
 set -euo pipefail
@@ -74,14 +77,57 @@ target_account() {
     echo "${a:-(unknown: aws sts get-caller-identity failed)}"
 }
 
-# parse_trusted <args>...: the rest of the command line is --trusted-role <ARN> pairs.
+# parse_trusted <args>...: the rest of the command line is --trusted-role <ARN> pairs, and on
+# a setup link (POLICY_FILE set) --praxis-trusted-role <ARN> pairs.
 TRUSTED=()
+PRAXIS_TRUSTED=()
+POLICY_FILE="" # never one inherited from the shell
 parse_trusted() {
     while [ "$#" -gt 0 ]; do
-        [ "$1" = "--trusted-role" ] && [ "$#" -ge 2 ] || die "unexpected argument: $1"
-        TRUSTED+=("$2")
+        [ "$#" -ge 2 ] || die "unexpected argument: $1"
+        case "$1" in
+            --trusted-role) TRUSTED+=("$2") ;;
+            --praxis-trusted-role) [ -n "$POLICY_FILE" ] || die "unexpected argument: $1"; PRAXIS_TRUSTED+=("$2") ;;
+            *) die "unexpected argument: $1" ;;
+        esac
         shift 2
     done
+}
+
+# check_owner <role> <webhook id>: a role this link did not create is never touched.
+# Sets EXISTING to the role's JSON, or "" when there is none.
+check_owner() {
+    local owner
+    EXISTING=$(aws iam get-role --role-name "$1" --output json 2>/dev/null) || { EXISTING=""; return 0; }
+    owner=$(aws iam list-role-tags --role-name "$1" --output json | jq -r '.Tags[]? | select(.Key=="facets-setup-link") | .Value')
+    [ "$owner" = "$2" ] || die "IAM role $1 already exists and was not created by this setup link; ask for a link with another account name"
+}
+# ensure_role <role> <webhook id> <trust policy> <description>: create the role, or update the
+# trust of the one an earlier run of this link created. Sets ENSURED_ARN.
+ensure_role() {
+    check_owner "$1" "$2"
+    if [ -n "$EXISTING" ]; then
+        aws iam update-assume-role-policy --role-name "$1" --policy-document "$3"
+        ENSURED_ARN=$(echo "$EXISTING" | jq -r .Role.Arn)
+        echo "Updated role: $ENSURED_ARN"
+    else
+        ENSURED_ARN=$(aws iam create-role --role-name "$1" --assume-role-policy-document "$3" \
+            --description "$4" \
+            --tags "Key=facets-setup-link,Value=$2" --output json | jq -r .Role.Arn)
+        echo "Created role: $ENSURED_ARN"
+    fi
+}
+
+# ReadOnlyAccess can read Parameter Store values (not Secrets Manager's); this takes that away.
+PRAXIS_DENY='{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":["ssm:GetParameter","ssm:GetParameters","ssm:GetParametersByPath","ssm:GetParameterHistory"],"Resource":"*"}]}'
+# praxis_trust <external id> <role ARN>...: like trust_policy, but Praxis's roles may live in
+# another AWS account than the control plane's.
+praxis_trust() {
+    local ext=$1; shift
+    jq -cn --arg ext "$ext" '($ARGS.positional | unique) as $roles
+        | {Version:"2012-10-17",Statement:[{Effect:"Allow",
+          Principal:{AWS:($roles | map(split(":") | .[0:5] + ["root"] | join(":")) | unique)},Action:"sts:AssumeRole",
+          Condition:{StringEquals:{"sts:ExternalId":$ext,"aws:PrincipalArn":$roles}}}]}' --args "$@"
 }
 
 if [ "$#" -ge 6 ] && [ "$5" = "--policy" ]; then
@@ -95,30 +141,50 @@ if [ "$#" -ge 6 ] && [ "$5" = "--policy" ]; then
     [ -r "$POLICY_FILE" ] || die "policy file not readable: $POLICY_FILE"
     jq -e '.Statement | length > 0' "$POLICY_FILE" >/dev/null || die "policy file is not an IAM policy: $POLICY_FILE"
 
+    PRAXIS_ROLE="" PRAXIS_ARN="" PRAXIS_EXTERNAL_ID="" PRAXIS_PLAN=()
+    if [ "${#PRAXIS_TRUSTED[@]}" -gt 0 ]; then
+        [ "${#TRUSTED[@]}" -gt 0 ] || die "--praxis-trusted-role needs --trusted-role: the main role must not trust Praxis"
+        for arn in "${PRAXIS_TRUSTED[@]}"; do
+            [[ "$arn" =~ ^arn:aws:iam::[0-9]{12}:role/[A-Za-z0-9+=,.@_/-]+$ ]] && [ "${#arn}" -le 600 ] || die "Praxis trusted role must be an IAM role ARN: $arn"
+            for main in "${TRUSTED[@]}"; do [ "$arn" != "$main" ] || die "a role can't be both --trusted-role and --praxis-trusted-role: $arn"; done
+        done
+        PRAXIS_ROLE=$(printf 'praxis-%s' "$ROLE_NAME" | cut -c1-64)
+        [ "$PRAXIS_ROLE" != "$ROLE_NAME" ] || die "role name $ROLE_NAME leaves no separate name for the Praxis role; ask for a link with another account name"
+        # Before the prompt: a taken name must not leave a half-made link behind.
+        check_owner "$PRAXIS_ROLE" "$WEBHOOK_ID"
+        PRAXIS_PLAN=("create or update a second IAM role $PRAXIS_ROLE for Praxis, assumed by only the role(s) ${PRAXIS_TRUSTED[*]}, with its own external ID"
+            "attach inline policy ${PRAXIS_ROLE}-Deny to $PRAXIS_ROLE: denies reading Parameter Store values"
+            "attach the AWS managed policy ReadOnlyAccess to $PRAXIS_ROLE")
+    fi
+
     confirm "$CP_HOST" \
         "create or update IAM role $ROLE_NAME in AWS account $(target_account)" \
         "let it be assumed by $(trusted_by "$ACCOUNT_ID" ${TRUSTED[@]+"${TRUSTED[@]}"})" \
-        "attach inline policy ${ROLE_NAME}-Policy from $POLICY_FILE: $(policy_summary "$POLICY_FILE")"
+        "attach inline policy ${ROLE_NAME}-Policy from $POLICY_FILE: $(policy_summary "$POLICY_FILE")" \
+        ${PRAXIS_PLAN[@]+"${PRAXIS_PLAN[@]}"}
 
     EXTERNAL_ID=$(uuidgen | tr '[:upper:]' '[:lower:]')
     TRUST_POLICY=$(trust_policy "$ACCOUNT_ID" "$EXTERNAL_ID" ${TRUSTED[@]+"${TRUSTED[@]}"})
 
     # A re-run of the same link (for example after a failed callback) updates the
     # role it created; a role this link did not create is never touched.
-    if EXISTING=$(aws iam get-role --role-name "$ROLE_NAME" --output json 2>/dev/null); then
-        OWNER=$(aws iam list-role-tags --role-name "$ROLE_NAME" --output json | jq -r '.Tags[]? | select(.Key=="facets-setup-link") | .Value')
-        [ "$OWNER" = "$WEBHOOK_ID" ] || die "IAM role $ROLE_NAME already exists and was not created by this setup link; ask for a link with another account name"
-        aws iam update-assume-role-policy --role-name "$ROLE_NAME" --policy-document "$TRUST_POLICY"
-        ROLE_ARN=$(echo "$EXISTING" | jq -r .Role.Arn)
-        echo "Updated role: $ROLE_ARN"
-    else
-        ROLE_ARN=$(aws iam create-role --role-name "$ROLE_NAME" --assume-role-policy-document "$TRUST_POLICY" \
-            --description "Facets control plane access, created from a setup link" \
-            --tags "Key=facets-setup-link,Value=$WEBHOOK_ID" --output json | jq -r .Role.Arn)
-        echo "Created role: $ROLE_ARN"
-    fi
+    ensure_role "$ROLE_NAME" "$WEBHOOK_ID" "$TRUST_POLICY" "Facets control plane access, created from a setup link"
+    ROLE_ARN=$ENSURED_ARN
     aws iam put-role-policy --role-name "$ROLE_NAME" --policy-name "${ROLE_NAME}-Policy" --policy-document "file://$POLICY_FILE"
     echo "Attached policy ${ROLE_NAME}-Policy."
+
+    if [ -n "$PRAXIS_ROLE" ]; then
+        PRAXIS_EXTERNAL_ID=$(uuidgen | tr '[:upper:]' '[:lower:]')
+        ensure_role "$PRAXIS_ROLE" "$WEBHOOK_ID" "$(praxis_trust "$PRAXIS_EXTERNAL_ID" "${PRAXIS_TRUSTED[@]}")" \
+            "Read-only access for Facets Praxis, created from a setup link"
+        PRAXIS_ARN=$ENSURED_ARN
+        # The deny goes first, so the role can never read a parameter value.
+        aws iam put-role-policy --role-name "$PRAXIS_ROLE" --policy-name "${PRAXIS_ROLE}-Deny" --policy-document "$PRAXIS_DENY" \
+            || die "could not block Parameter Store reads on $PRAXIS_ROLE, so it got no access and nothing was linked; fix the issue above and run the same command again"
+        aws iam attach-role-policy --role-name "$PRAXIS_ROLE" --policy-arn "$(echo "$PRAXIS_ARN" | cut -d: -f1-2):iam::aws:policy/ReadOnlyAccess" \
+            || die "could not attach ReadOnlyAccess to $PRAXIS_ROLE, so nothing was linked; fix the issue above and run the same command again"
+        echo "Attached ReadOnlyAccess to $PRAXIS_ROLE, with Parameter Store values denied."
+    fi
 
     echo "Waiting 10 seconds for IAM to propagate..."
     sleep 10
@@ -127,7 +193,8 @@ if [ "$#" -ge 6 ] && [ "$5" = "--policy" ]; then
     # No -f: curl drops the response body on an HTTP error with -f, and that body
     # carries the control plane's reason. The status is checked below instead.
     CODE=$(jq -cn --arg w "$WEBHOOK_ID" --arg e "$EXTERNAL_ID" --arg r "$ROLE_ARN" --arg n "$ROLE_NAME" \
-            '{webhookId:$w,payload:{externalId:$e,iamRole:$r,name:$n}}' |
+            --arg pr "$PRAXIS_ARN" --arg pe "$PRAXIS_EXTERNAL_ID" \
+            '{webhookId:$w,payload:({externalId:$e,iamRole:$r,name:$n} + (if $pr == "" then {} else {praxisIamRole:$pr,praxisExternalId:$pe} end))}' |
         curl -sS --proto "=${CP_SCHEME:-https}" --tlsv1.2 --retry 3 -X POST -H 'Content-Type: application/json' --data-binary @- -o "$RESP" \
         -w '%{http_code}' "${CP_SCHEME:-https}://${CP_HOST}/public/v1/link-aws") || die "could not reach the control plane at $CP_HOST"
     if [[ "$CODE" != 2* ]]; then
@@ -140,6 +207,7 @@ if [ "$#" -ge 6 ] && [ "$5" = "--policy" ]; then
     else
         echo "Linked '$ROLE_NAME': role $ROLE_ARN trusted by AWS account $ACCOUNT_ID with an external ID."
     fi
+    [ -z "$PRAXIS_ROLE" ] || echo "Praxis uses its own read-only role $PRAXIS_ARN, trusted only by ${PRAXIS_TRUSTED[*]}."
     exit 0
 fi
 
