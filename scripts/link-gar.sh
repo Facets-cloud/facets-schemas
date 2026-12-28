@@ -155,9 +155,9 @@ keyless() {
         case " ${list[*]} " in *" $current "*) ;; *) current="" ;; esac
         choose "Which project holds the registry?" "$current" "${list[@]}"; PROJECT_ID=$CHOICE
         list=()
-        # projects/<project>/locations/<location>/repositories/<name>
-        while IFS= read -r l; do if [ -n "$l" ]; then list+=("$l"); fi; done < <(gcloud artifacts repositories list --project "$PROJECT_ID" --filter="format=DOCKER" --format='value(name)' 2>/dev/null |
-            awk -F/ 'NF==6 {print "https://" $4 "-docker.pkg.dev/" $2 "/" $6}')
+        # value(name) would print the short name only, without the location.
+        while IFS= read -r l; do if [ -n "$l" ]; then list+=("$l"); fi; done < <(gcloud artifacts repositories list --project "$PROJECT_ID" --filter="format=DOCKER" --format='value(name.segment(1),name.segment(3),name.segment(5))' 2>/dev/null |
+            awk 'NF==3 {print "https://" $2 "-docker.pkg.dev/" $1 "/" $3}')
         [ "${#list[@]}" -gt 0 ] || die "project $PROJECT_ID has no Docker repository in Artifact Registry. Create one, then run this again"
         choose "Which repository should Facets link?" "" "${list[@]}"
         parse_repository "$CHOICE"

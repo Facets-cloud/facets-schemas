@@ -14,7 +14,8 @@ case "$*" in
   "config get-value"*) echo acme-prod ;;
   "artifacts locations list"*) echo us-central1 ;;
   *"repositories list"*"--format=json"*) echo '[{"name":"projects/acme-prod/locations/us-central1/repositories/payments"}]' ;;
-  *"repositories list"*) echo projects/acme-prod/locations/us-central1/repositories/payments ;;
+  *"repositories list"*"value(name.segment(1),name.segment(3),name.segment(5))"*) echo acme-prod us-central1 payments ;;
+  *"repositories list"*) echo payments ;; # gcloud lists short names unless asked for the parts
   *"repositories describe"*) echo "${FORMAT:-DOCKER}" ;;
   *"repositories add-iam-policy-binding"*principalSet*) [ -z "${REFUSE:-}" ] || exit 1 ;;
   *"service-accounts describe"*) exit 1 ;;
