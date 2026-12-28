@@ -48,7 +48,7 @@ usage_keyless() { echo "Usage: $0 <artifactory_name> <callback_uri> <webhookId> 
 PROJECT_RE='^[a-z][a-z0-9-]{4,28}[a-z0-9]$'
 # parse_repository <uri>: sets LOCATION, PROJECT_ID and REPOSITORY.
 parse_repository() {
-    local re='^(https://)?([a-z][a-z0-9-]*)-docker[.]pkg[.]dev/([a-z][a-z0-9-]{4,28}[a-z0-9])/([a-z][a-z0-9-]{0,62})/?$'
+    local re='^(https://)?([a-z][a-z0-9-]*)-docker[.]pkg[.]dev/([a-z][a-z0-9-]{4,28}[a-z0-9])/([a-z][a-z0-9-]{0,62}|((us|eu|asia)[.])?gcr[.]io)/?$'
     [[ "$1" =~ $re ]] || die "the repository must be https://<location>-docker.pkg.dev/<project>/<repository>, got: $1"
     LOCATION=${BASH_REMATCH[2]}; PROJECT_ID=${BASH_REMATCH[3]}; REPOSITORY=${BASH_REMATCH[4]}
 }

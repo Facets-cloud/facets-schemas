@@ -108,6 +108,9 @@ run "$A" "$U" acme-prod other-proj --yes
 [ $rc = 0 ] && [ "$(grep -cF "$SET" "$LOG")" = 2 ] && ! grep -q '^curl' "$LOG"; check "allow-project: grants, no callback" $?
 run "$A" "$U" hidden-proj --yes; [ $rc != 0 ] && ! grep -q add-iam "$LOG"; check "allow-project: unreadable project refused" $?
 IN="$T/no" run "$A" "$U" acme-prod; [ $rc != 0 ] && ! grep -q add-iam "$LOG"; check "allow-project: asks first" $?
+run "$A" https://us-docker.pkg.dev/acme-prod/us.gcr.io acme-prod --yes
+[ $rc = 0 ] && grep -qF "add-iam-policy-binding us.gcr.io --location us --project acme-prod" "$LOG"; check "allow-project: a gcr.io repository" $?
+run "$A" https://us-docker.pkg.dev/acme-prod/evil.io acme-prod --yes; [ $rc != 0 ] && [ ! -s "$LOG" ]; check "allow-project: other names with dots refused" $?
 block() { sed -n '/^PROJECT_RE=/,/^# --- end of copied block/p' "$1"; }
 [ -n "$(block "$G")" ] && [ "$(block "$G")" = "$(block "$A")" ]; check "copied block is the same in both" $?
 exit $fail
