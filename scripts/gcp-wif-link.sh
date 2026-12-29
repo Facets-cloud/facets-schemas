@@ -2,7 +2,7 @@
 # Keyless GCP link. No service account keys. The mode comes from the grants file only:
 #  - grants has oidcIssuer (control plane on Kubernetes, e.g. EKS): Workload Identity Federation.
 #    The pool gets an OIDC provider trusting that cluster's service account token issuer, and
-#    facets-<name> trusts only the Kubernetes service accounts in k8sSubjects (the tenant's release pods).
+#    facets-<name> trusts only the Kubernetes service accounts in k8sSubjects (the tenant's release pods and actions).
 #  - grants has impersonatorServiceAccount (GCP-hosted control plane): that service account impersonates
 #    facets-<name> (roles/iam.serviceAccountTokenCreator on it); no pool or provider.
 # Usage: bash gcp-wif-link.sh <CP_HOST> '<ACCOUNT_NAME>' <WEBHOOK_ID> --grants grants.json [--project <id>] [--yes]
@@ -96,11 +96,22 @@ else
   [ -n "$ISSUER" ] || die "grants file names neither oidcIssuer nor impersonatorServiceAccount; get a fresh setup link"
   # Google fetches the issuer's keys itself, so it must be public https.
   [[ "$ISSUER" =~ ^https://[A-Za-z0-9.-]+(/[A-Za-z0-9._~/-]*)?$ ]] || die "invalid oidcIssuer in grants: $ISSUER"
-  AUDIENCE=$(jstr oidcAudience)
-  [[ "$AUDIENCE" =~ ^[A-Za-z0-9._:/-]{1,128}$ ]] || die "invalid oidcAudience in grants: $AUDIENCE"
+  # Token audiences the provider accepts: releases and actions use different ones.
+  # Older control planes send only the single oidcAudience.
+  AUDIENCES=()
+  add_audience() { case " ${AUDIENCES[*]-} " in *" $1 "*) ;; *) AUDIENCES+=("$1") ;; esac; }
+  while IFS= read -r aud; do
+    [[ "$aud" =~ ^[A-Za-z0-9._:/-]{1,128}$ ]] || die "invalid oidcAudiences entry in grants: $aud"
+    add_audience "$aud"
+  done < <(jlist oidcAudiences)
+  if [ "${#AUDIENCES[@]}" = 0 ]; then
+    aud=$(jstr oidcAudience)
+    [[ "$aud" =~ ^[A-Za-z0-9._:/-]{1,128}$ ]] || die "invalid oidcAudience in grants: $aud"
+    add_audience "$aud"
+  fi
   PROVIDER=$(jstr workloadIdentityProvider)
   [[ "$PROVIDER" =~ ^[a-z][a-z0-9-]{2,30}[a-z0-9]$ ]] || die "invalid workloadIdentityProvider in grants: $PROVIDER"
-  # Only the tenant's release pods' Kubernetes service accounts are trusted, never the whole cluster.
+  # Only the tenant's own Kubernetes service accounts (release pods, actions) are trusted, never the whole cluster.
   SUBJECTS=()
   while IFS= read -r sub; do
     [ -n "$sub" ] || continue
@@ -150,7 +161,7 @@ echo "Project: $PROJECT_ID ($PROJECT_NUMBER)"
 if [ "$MODE" = impersonation ]; then
   TRUST="only the Facets control plane service account $IMPERSONATOR (impersonation)"
 else
-  TRUST="only the Kubernetes service accounts ${SUBJECTS[*]} of the cluster with OIDC issuer $ISSUER (workload identity pool facets-cp-pool)"
+  TRUST="only the Kubernetes service accounts ${SUBJECTS[*]} of the cluster with OIDC issuer $ISSUER, with token audience(s) ${AUDIENCES[*]} (workload identity pool facets-cp-pool)"
 fi
 confirm "$CP_HOST" \
   "in GCP project $PROJECT_ID: enable ${#APIS[@]} APIs and the IAM APIs, create service account facets-$ACCOUNT_NAME (or reuse it)" \
@@ -208,12 +219,15 @@ case "$STATE" in
   DELETED) gcloud iam workload-identity-pools undelete "$POOL" "${LOC[@]}" ;;
   *) echo "Pool exists: $POOL" ;;
 esac
-if gcloud iam workload-identity-pools providers describe "$PROVIDER" --workload-identity-pool "$POOL" "${LOC[@]}" >/dev/null 2>&1; then
+# update-oidc replaces the audience list, so keep what the provider already accepts.
+if EXISTING_AUDS=$(gcloud iam workload-identity-pools providers describe "$PROVIDER" --workload-identity-pool "$POOL" "${LOC[@]}" --format='value(oidc.allowedAudiences.list())' 2>/dev/null); then
   verb=update-oidc
+  IFS=, read -r -a KEEP <<< "$EXISTING_AUDS"
+  for aud in ${KEEP[@]+"${KEEP[@]}"}; do add_audience "$aud"; done
 else
   verb=create-oidc
 fi
-gcloud iam workload-identity-pools providers "$verb" "$PROVIDER" --workload-identity-pool "$POOL" "${LOC[@]}"   --issuer-uri "$ISSUER" --allowed-audiences "$AUDIENCE" --attribute-mapping "google.subject=assertion.sub"
+gcloud iam workload-identity-pools providers "$verb" "$PROVIDER" --workload-identity-pool "$POOL" "${LOC[@]}"   --issuer-uri "$ISSUER" --allowed-audiences "$(IFS=,; echo "${AUDIENCES[*]}")" --attribute-mapping "google.subject=assertion.sub"
 
 # Let only those Kubernetes service accounts impersonate the SA.
 POOL_PATH="iam.googleapis.com/projects/$PROJECT_NUMBER/locations/global/workloadIdentityPools/$POOL"

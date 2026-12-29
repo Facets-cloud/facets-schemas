@@ -1,11 +1,16 @@
 #!/usr/bin/env bash
 
 # Setup links (control plane /v2/setup/<id>) pass the policy to apply as a file:
-#   aws-account-link.sh <CP_HOST> <NAME> <WEBHOOK_ID> <FACETS_ACCOUNT_ID> --policy policy.json [--trusted-role <role ARN>]... [--yes]
+#   aws-account-link.sh <CP_HOST> <NAME> <WEBHOOK_ID> <FACETS_ACCOUNT_ID> --policy policy.json [--trusted-role <role ARN>]...
+#     [--actions-issuer <https URL> --actions-subject <system:serviceaccount:NS:NAME> --actions-audience <aud>] [--yes]
 # The Settings > Accounts command uses the 4-argument flow below it:
 #   aws-account-link.sh <CP_HOST> <NAME> <WEBHOOK_ID> <FACETS_ACCOUNT_ID> [--trusted-role <role ARN>]... [--yes]
 # Each --trusted-role limits the trust to that Facets role (aws:PrincipalArn), so
 # other roles in the Facets account can't assume this one even with the external ID.
+# The --actions-* flags (all three or none) let Facets actions assume the role with
+# their Kubernetes token, from a control plane on any cloud: the script registers the
+# issuer as an IAM OIDC provider (or adds the audience to the existing one) and trusts
+# that one service account.
 # Before changing anything the script shows what it will do and asks for a typed "yes";
 # --yes (or FACETS_ASSUME_YES=1) skips that prompt.
 set -euo pipefail
@@ -46,11 +51,33 @@ policy_summary() {
         | "\(length) allowed actions on all resources: \(.[0:8] | join(", "))\(if length > 8 then ", ..." else "" end)"' "$1"
 }
 # trust_policy <facets account> <external id> <trusted role ARN>...
+# Also trusts the actions service account once ensure_oidc_provider has set OIDC_ARN.
 trust_policy() {
     local acct=$1 ext=$2; shift 2
     jq -cn --arg acct "$acct" --arg ext "$ext" --argjson roles "$(jq -cn '$ARGS.positional | unique' --args "$@")" \
+        --arg oidc "$OIDC_ARN" --arg host "${ACTIONS_ISSUER#https://}" --arg sub "$ACTIONS_SUBJECT" --arg aud "$ACTIONS_AUDIENCE" \
         '{Version:"2012-10-17",Statement:[{Effect:"Allow",Principal:{AWS:("arn:aws:iam::"+$acct+":root")},Action:"sts:AssumeRole",
-          Condition:({StringEquals:{"sts:ExternalId":$ext}} | if ($roles|length) > 0 then .StringEquals["aws:PrincipalArn"]=$roles else . end)}]}'
+          Condition:({StringEquals:{"sts:ExternalId":$ext}} | if ($roles|length) > 0 then .StringEquals["aws:PrincipalArn"]=$roles else . end)}]}
+          | if $oidc == "" then . else .Statement += [{Effect:"Allow",Principal:{Federated:$oidc},Action:"sts:AssumeRoleWithWebIdentity",
+              Condition:{StringEquals:{($host+":sub"):$sub,($host+":aud"):$aud}}}] end'
+}
+# ensure_oidc_provider: set OIDC_ARN to the account's IAM OIDC provider for ACTIONS_ISSUER,
+# accepting ACTIONS_AUDIENCE. An account holds one provider per issuer and other roles may
+# use it, so an existing one only gains the audience (a no-op when already there).
+ensure_oidc_provider() {
+    local providers
+    providers=$(aws iam list-open-id-connect-providers --output json) || die "could not list the account's IAM OIDC providers"
+    OIDC_ARN=$(jq -r --arg s ":oidc-provider/${ACTIONS_ISSUER#https://}" '[.OpenIDConnectProviderList[]?.Arn | select(endswith($s))][0] // ""' <<< "$providers")
+    if [ -n "$OIDC_ARN" ]; then
+        aws iam add-client-id-to-open-id-connect-provider --open-id-connect-provider-arn "$OIDC_ARN" --client-id "$ACTIONS_AUDIENCE" \
+            || die "could not add audience $ACTIONS_AUDIENCE to $OIDC_ARN"
+        echo "OIDC provider exists: $OIDC_ARN (accepts $ACTIONS_AUDIENCE)"
+    else
+        # No --thumbprint-list: IAM checks the issuer against its trusted CAs and looks the thumbprint up itself.
+        OIDC_ARN=$(aws iam create-open-id-connect-provider --url "$ACTIONS_ISSUER" --client-id-list "$ACTIONS_AUDIENCE" --query OpenIDConnectProviderArn --output text) \
+            || die "could not create the IAM OIDC provider for $ACTIONS_ISSUER (if --thumbprint-list is reported missing, update the AWS CLI)"
+        echo "Created OIDC provider: $OIDC_ARN"
+    fi
 }
 # validate <host> <role name> <facets account> <trusted role ARN>...
 validate() {
@@ -74,20 +101,34 @@ target_account() {
     echo "${a:-(unknown: aws sts get-caller-identity failed)}"
 }
 
-# parse_trusted <args>...: the rest of the command line is --trusted-role <ARN> pairs.
+# parse_options <args>...: the rest of the command line is --trusted-role and --actions-* pairs.
 TRUSTED=()
-parse_trusted() {
+ACTIONS_ISSUER="" ACTIONS_SUBJECT="" ACTIONS_AUDIENCE="" OIDC_ARN=""
+parse_options() {
     while [ "$#" -gt 0 ]; do
-        [ "$1" = "--trusted-role" ] && [ "$#" -ge 2 ] || die "unexpected argument: $1"
-        TRUSTED+=("$2")
+        case "$1" in --trusted-role|--actions-issuer|--actions-subject|--actions-audience) ;; *) die "unexpected argument: $1" ;; esac
+        [ -n "${2:-}" ] || die "$1 needs a value"
+        case "$1" in
+            --trusted-role) TRUSTED+=("$2") ;;
+            --actions-issuer) ACTIONS_ISSUER=$2 ;;
+            --actions-subject) ACTIONS_SUBJECT=$2 ;;
+            --actions-audience) ACTIONS_AUDIENCE=$2 ;;
+        esac
         shift 2
     done
+    [ -n "$ACTIONS_ISSUER$ACTIONS_SUBJECT$ACTIONS_AUDIENCE" ] || return 0
+    [ -n "$ACTIONS_ISSUER" ] && [ -n "$ACTIONS_SUBJECT" ] && [ -n "$ACTIONS_AUDIENCE" ] \
+        || die "--actions-issuer, --actions-subject and --actions-audience go together; pass all three or none"
+    # AWS fetches the issuer's keys itself, so it must be public https without a port.
+    [[ "$ACTIONS_ISSUER" =~ ^https://[A-Za-z0-9.-]+(/[A-Za-z0-9._~/-]*)?$ ]] && [ "${#ACTIONS_ISSUER}" -le 255 ] || die "invalid --actions-issuer: $ACTIONS_ISSUER"
+    [[ "$ACTIONS_SUBJECT" =~ ^system:serviceaccount:[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?:[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$ ]] || die "invalid --actions-subject: $ACTIONS_SUBJECT"
+    [[ "$ACTIONS_AUDIENCE" =~ ^[A-Za-z0-9._:/-]{1,128}$ ]] || die "invalid --actions-audience: $ACTIONS_AUDIENCE"
 }
 
 if [ "$#" -ge 6 ] && [ "$5" = "--policy" ]; then
     CP_HOST=$1 ROLE_NAME=$2 WEBHOOK_ID=$3 ACCOUNT_ID=$4 POLICY_FILE=$6
     shift 6
-    parse_trusted "$@"
+    parse_options "$@"
     command -v aws >/dev/null || die "aws CLI not found"
     command -v jq >/dev/null || die "jq not found"
     validate "$CP_HOST" "$ROLE_NAME" "$ACCOUNT_ID" ${TRUSTED[@]+"${TRUSTED[@]}"}
@@ -95,19 +136,27 @@ if [ "$#" -ge 6 ] && [ "$5" = "--policy" ]; then
     [ -r "$POLICY_FILE" ] || die "policy file not readable: $POLICY_FILE"
     jq -e '.Statement | length > 0' "$POLICY_FILE" >/dev/null || die "policy file is not an IAM policy: $POLICY_FILE"
 
+    ACTIONS_LINES=()
+    [ -z "$ACTIONS_ISSUER" ] || ACTIONS_LINES=(
+        "register $ACTIONS_ISSUER as an IAM OIDC provider accepting token audience $ACTIONS_AUDIENCE (or add the audience to the existing one)"
+        "let Facets actions, the Kubernetes service account $ACTIONS_SUBJECT of that issuer, assume the role too")
     confirm "$CP_HOST" \
         "create or update IAM role $ROLE_NAME in AWS account $(target_account)" \
         "let it be assumed by $(trusted_by "$ACCOUNT_ID" ${TRUSTED[@]+"${TRUSTED[@]}"})" \
+        ${ACTIONS_LINES[@]+"${ACTIONS_LINES[@]}"} \
         "attach inline policy ${ROLE_NAME}-Policy from $POLICY_FILE: $(policy_summary "$POLICY_FILE")"
-
-    EXTERNAL_ID=$(uuidgen | tr '[:upper:]' '[:lower:]')
-    TRUST_POLICY=$(trust_policy "$ACCOUNT_ID" "$EXTERNAL_ID" ${TRUSTED[@]+"${TRUSTED[@]}"})
 
     # A re-run of the same link (for example after a failed callback) updates the
     # role it created; a role this link did not create is never touched.
     if EXISTING=$(aws iam get-role --role-name "$ROLE_NAME" --output json 2>/dev/null); then
         OWNER=$(aws iam list-role-tags --role-name "$ROLE_NAME" --output json | jq -r '.Tags[]? | select(.Key=="facets-setup-link") | .Value')
         [ "$OWNER" = "$WEBHOOK_ID" ] || die "IAM role $ROLE_NAME already exists and was not created by this setup link; ask for a link with another account name"
+    fi
+    [ -z "$ACTIONS_ISSUER" ] || ensure_oidc_provider
+
+    EXTERNAL_ID=$(uuidgen | tr '[:upper:]' '[:lower:]')
+    TRUST_POLICY=$(trust_policy "$ACCOUNT_ID" "$EXTERNAL_ID" ${TRUSTED[@]+"${TRUSTED[@]}"})
+    if [ -n "$EXISTING" ]; then
         aws iam update-assume-role-policy --role-name "$ROLE_NAME" --policy-document "$TRUST_POLICY"
         ROLE_ARN=$(echo "$EXISTING" | jq -r .Role.Arn)
         echo "Updated role: $ROLE_ARN"
@@ -140,11 +189,13 @@ if [ "$#" -ge 6 ] && [ "$5" = "--policy" ]; then
     else
         echo "Linked '$ROLE_NAME': role $ROLE_ARN trusted by AWS account $ACCOUNT_ID with an external ID."
     fi
+    [ -z "$OIDC_ARN" ] || echo "Facets actions ($ACTIONS_SUBJECT) can also assume it through $OIDC_ARN."
     exit 0
 fi
 
 if [ "$#" -lt 4 ]; then
     echo "Usage: $0 <CP_URL> <ROLE_NAME> <WEBHOOK_ID> <ACCOUNT_ID> [--policy <policy.json>] [--trusted-role <role ARN>]... [--yes]"
+    echo "With --policy: [--actions-issuer <URL> --actions-subject <system:serviceaccount:NS:NAME> --actions-audience <aud>]"
     exit 1
 fi
 
@@ -153,7 +204,8 @@ ROLE_NAME=$2
 WEBHOOK_ID=$3
 ACCOUNT_ID=$4
 shift 4
-parse_trusted "$@"
+parse_options "$@"
+[ -z "$ACTIONS_ISSUER" ] || die "the --actions-* flags need --policy (setup links only)"
 validate "$CP_URL" "$ROLE_NAME" "$ACCOUNT_ID" ${TRUSTED[@]+"${TRUSTED[@]}"}
 [ -n "$WEBHOOK_ID" ] || die "webhook id is required"
 

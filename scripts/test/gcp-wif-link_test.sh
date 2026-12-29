@@ -17,6 +17,7 @@ case "$*" in
   "projects describe"*) echo 123456 ;;
   *"pools describe"*"--format=value(state)"*) [ "${EXISTS:-}" = 1 ] && echo ACTIVE ;;
   *get-iam-policy*) [ -n "${OLDBIND:-}" ] && echo "principalSet://iam.googleapis.com/projects/123456/locations/global/workloadIdentityPools/facets-cp-pool/attribute.aws_account/111122223333" ;;
+  *"providers describe"*) [ "${EXISTS:-}" = 1 ] || exit 1; echo "${LIVE_AUDS:-}" ;;
   *describe*) [ "${EXISTS:-}" = 1 ] || exit 1 ;;
 esac
 exit 0
@@ -115,6 +116,24 @@ EXISTS=1 run cp.example acme hook1 --grants "$T/full.json"; rc=$?
 ok "providers update-oidc facets-k8s-0123456789ab" "rerun: provider updated"
 no "service-accounts create" "rerun: SA not recreated"
 no "pools create" "rerun: pool not recreated"
+
+# Audiences: the list wins over the single value; a re-run keeps what the provider already accepts.
+python3 -c "import json;d=json.load(open('$T/full.json'));d['oidcAudiences']=['facets-gcp-wif','facets-actions'];d['k8sSubjects'].append('system:serviceaccount:tekton-pipelines:facets-actions-sa-1234');print(json.dumps(d))" > "$T/auds.json"
+python3 -c "import json;d=json.load(open('$T/auds.json'));d['oidcAudiences']=['facets-actions','a,b'];print(json.dumps(d))" > "$T/badauds.json"
+run cp.example acme hook1 --grants "$T/auds.json"; rc=$?
+[ $rc = 0 ] && echo "ok   audiences: exit 0" || { echo "FAIL audiences exit $rc"; cat "$T/out"; fail=1; }
+ok "providers create-oidc facets-k8s-0123456789ab --workload-identity-pool facets-cp-pool --project my-proj --location global --issuer-uri https://oidc.eks.us-east-2.amazonaws.com/id/8FB31AB8 --allowed-audiences facets-gcp-wif,facets-actions --attribute-mapping" "audiences: new provider accepts both"
+ok "subject/system:serviceaccount:tekton-pipelines:facets-actions-sa-1234" "audiences: actions account bound"
+grep -q 'token audience(s) facets-gcp-wif facets-actions' "$T/out" && echo "ok   audiences: confirmation names them" || { echo "FAIL audiences confirmation"; fail=1; }
+for c in "auds.json:facets-gcp-wif:facets-gcp-wif,facets-actions:adds facets-actions" "full.json:facets-gcp-wif,facets-actions:facets-gcp-wif,facets-actions:single-audience grants keep facets-actions" \
+  "auds.json:custom-aud:facets-gcp-wif,facets-actions,custom-aud:keeps a customer's own audience" "auds.json::facets-gcp-wif,facets-actions:provider without a list"; do
+  IFS=: read -r f live want what <<< "$c"
+  EXISTS=1 LIVE_AUDS=$live run cp.example acme hook1 --grants "$T/$f"
+  ok "--allowed-audiences $want --attribute-mapping" "audiences, rerun: $what"
+  no "create-oidc" "audiences, rerun: provider not recreated"
+done
+run cp.example acme hook1 --grants "$T/badauds.json"; rc=$?
+[ $rc != 0 ] && grep -q "invalid oidcAudiences entry" "$T/out" && ! grep -q 'service-accounts create' "$LOG" && echo "ok   audiences: bad entry refused before any change" || { echo "FAIL bad audiences rc=$rc"; fail=1; }
 
 python3 -c "import json;d=json.load(open('$T/full.json'));d['apis']=['api%d.googleapis.com'%i for i in range(41)];print(json.dumps(d))" > "$T/many.json"
 run cp.example acme hook1 --grants "$T/many.json"; rc=$?
