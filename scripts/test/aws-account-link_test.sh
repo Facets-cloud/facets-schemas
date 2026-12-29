@@ -12,6 +12,9 @@ case "$*" in
   "iam get-role"*) [ -n "${EXISTS:-}" ] && echo '{"Role":{"Arn":"arn:aws:iam::444455556666:role/acme"}}' && exit 0; exit 254 ;;
   "iam list-role-tags"*) echo "{\"Tags\":[{\"Key\":\"facets-setup-link\",\"Value\":\"${OWNER:-}\"}]}" ;;
   "iam create-role"*) echo '{"Role":{"Arn":"arn:aws:iam::444455556666:role/acme"}}' ;;
+  "iam list-open-id-connect-providers"*) [ -z "${OIDC_DENIED:-}" ] || exit 254
+    for id in OTHER ${OIDC_EXISTS:+ABC}; do echo "arn:aws:iam::444455556666:oidc-provider/oidc.example/id/$id"; done | jq -Rn '{OpenIDConnectProviderList:[inputs|{Arn:.}]}' ;;
+  "iam create-open-id-connect-provider"*) echo "arn:aws:iam::444455556666:oidc-provider/oidc.example/id/ABC" ;;
   "iam put-role-policy"*) f="${@: -1}"; cp "${f#file://}" "$ATTACHED" ;;
 esac
 STUB
@@ -94,6 +97,43 @@ for bad in "--trusted-role arn:aws:iam::999999999999:role/x" "--trusted-role arn
 done
 
 # The original 4-argument flow keeps its usage line and still rejects a wrong argument count.
+run cp.example acme hook1 111122223333 --policy "$T/policy.json"
+no "open-id-connect" "no actions flags: no OIDC provider call"
+no "AssumeRoleWithWebIdentity" "no actions flags: trust has no federated statement"
+
+SUB=system:serviceaccount:tekton-pipelines:facets-actions-sa-1234
+ACT=(--actions-issuer https://oidc.example/id/ABC --actions-subject "$SUB" --actions-audience facets-actions)
+FED='{"Effect":"Allow","Principal":{"Federated":"arn:aws:iam::444455556666:oidc-provider/oidc.example/id/ABC"},"Action":"sts:AssumeRoleWithWebIdentity","Condition":{"StringEquals":{"oidc.example/id/ABC:sub":"'$SUB'","oidc.example/id/ABC:aud":"facets-actions"}}}'
+# trust <create-role|update-assume-role-policy>: the trust policy document sent to AWS.
+trust() { grep "^aws iam $1" "$LOG" | grep -o '{"Version".*\]}'; }
+run cp.example acme hook1 111122223333 --policy "$T/policy.json" --trusted-role "$R1" "${ACT[@]}"; rc=$?
+[ $rc = 0 ] && echo "ok   actions: exit 0" || { echo "FAIL actions exit $rc"; cat "$T/out"; fail=1; }
+ok "iam create-open-id-connect-provider --url https://oidc.example/id/ABC --client-id-list facets-actions" "actions, no provider: created with the audience"
+no "--thumbprint-list" "actions: no thumbprint sent"
+no "add-client-id" "actions, no provider: nothing added to other providers"
+[ "$(trust create-role | jq -c '.Statement[1]')" = "$FED" ] && echo "ok   actions: trust limited to that subject and audience" || { echo "FAIL actions trust"; trust create-role; fail=1; }
+[ "$(trust create-role | jq -c '[(.Statement|length), .Statement[0].Action, .Statement[0].Condition.StringEquals["aws:PrincipalArn"]]')" = '[2,"sts:AssumeRole",["'$R1'"]]' ] && echo "ok   actions: Facets role trust kept beside it" || { echo "FAIL actions first statement"; trust create-role; fail=1; }
+grep -q "register https://oidc.example/id/ABC as an IAM OIDC provider" "$T/out" && grep -q "Kubernetes service account $SUB" "$T/out" && echo "ok   actions: confirmation names issuer and account" || { echo "FAIL actions confirmation"; cat "$T/out"; fail=1; }
+
+OIDC_EXISTS=1 EXISTS=1 OWNER=hook1 run cp.example acme hook1 111122223333 --policy "$T/policy.json" "${ACT[@]}"; rc=$?
+[ $rc = 0 ] && echo "ok   actions, provider exists: exit 0" || { echo "FAIL actions existing exit $rc"; cat "$T/out"; fail=1; }
+ok "iam add-client-id-to-open-id-connect-provider --open-id-connect-provider-arn arn:aws:iam::444455556666:oidc-provider/oidc.example/id/ABC --client-id facets-actions" "actions, provider exists: audience added"
+no "create-open-id-connect-provider" "actions, provider exists: not recreated"
+no "delete-open-id-connect-provider" "actions, provider exists: not deleted"
+[ "$(trust update-assume-role-policy | jq -c '.Statement[1]')" = "$FED" ] && echo "ok   actions: rerun trusts the actions account" || { echo "FAIL actions rerun trust"; fail=1; }
+
+EXISTS=1 OWNER=someone-else run cp.example acme hook1 111122223333 --policy "$T/policy.json" "${ACT[@]}"; rc=$?
+[ $rc != 0 ] && ! grep -q 'open-id-connect' "$LOG" && echo "ok   actions: foreign role refused before any provider change" || { echo "FAIL actions foreign role rc=$rc"; fail=1; }
+OIDC_DENIED=1 run cp.example acme hook1 111122223333 --policy "$T/policy.json" "${ACT[@]}"; rc=$?
+[ $rc != 0 ] && ! grep -qE 'create-role|create-open-id|^curl' "$LOG" && echo "ok   actions: provider list denied stops before the role" || { echo "FAIL actions denied rc=$rc"; fail=1; }
+
+for bad in "--actions-issuer https://oidc.example/id/ABC" "--actions-issuer https://oidc.example/id/ABC --actions-subject $SUB" "--actions-subject $SUB --actions-audience facets-actions"   "--actions-issuer '' --actions-subject '' --actions-audience ''" "--actions-issuer http://oidc.example --actions-subject $SUB --actions-audience a" "--actions-issuer https://oidc.example:6443 --actions-subject $SUB --actions-audience a"   "--actions-issuer https://oidc.example --actions-subject 'system:serviceaccount:ns:*' --actions-audience a" "--actions-issuer https://oidc.example --actions-subject $SUB --actions-audience 'a b'" "--actions-issuer"; do
+  eval "run cp.example acme hook1 111122223333 --policy $T/policy.json $bad"; rc=$?
+  [ $rc != 0 ] && ! grep -q '^aws iam' "$LOG" && ! grep -q '^curl' "$LOG" && echo "ok   bad actions flags refused before any change: $bad" || { echo "FAIL bad actions flags: $bad"; fail=1; }
+done
+run cp.example acme hook1 111122223333 "${ACT[@]}"; rc=$?
+[ $rc != 0 ] && grep -q "need --policy" "$T/out" && ! grep -q '^aws iam' "$LOG" && echo "ok   actions flags without --policy refused" || { echo "FAIL actions without --policy rc=$rc"; fail=1; }
+
 run a b c; rc=$?
 [ $rc = 1 ] && grep -q "Usage: .*<ACCOUNT_ID> \[--policy" "$T/out" && echo "ok   legacy arg count unchanged" || { echo "FAIL legacy usage rc=$rc"; fail=1; }
 
