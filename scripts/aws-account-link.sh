@@ -40,10 +40,13 @@ confirm() {
 }
 # --- end of shared block
 
-# policy_summary <policy file>: one line naming what the policy allows.
+# policy_summary <policy file>: every allowed action, grouped under the resource it applies to.
 policy_summary() {
-    jq -r '[.Statement[] | select(.Effect == "Allow") | [.Action] | flatten[]] | unique
-        | "\(length) allowed actions on all resources: \(.[0:8] | join(", "))\(if length > 8 then ", ..." else "" end)"' "$1"
+    jq -r '[.Statement | if type == "array" then .[] else . end | select(.Effect == "Allow")
+        | {r: (if .NotResource then "everything except " + ([.NotResource] | flatten | join(", "))
+               else ([.Resource // "(no resource)"] | flatten) as $r | if ($r | index("*")) then "all resources" else ($r | join(", ")) end end),
+           a: (if .NotAction then ["everything except " + ([.NotAction] | flatten | join(", "))] else [.Action] | flatten end)}]
+        | group_by(.r) | map((map(.a[]) | unique) as $a | "\($a | length) on \(.[0].r): \($a | join(", "))") | join("; ")' "$1"
 }
 # trust_policy <facets account> <external id> <trusted role ARN>...
 trust_policy() {
@@ -162,6 +165,7 @@ echo "Select access mode:"
 echo "  1) Write access (default) - Use this to provision environments in AWS using Facets"
 echo "  2) Read-only access - Use this to discover Facets blueprint from existing setup"
 echo "  3) Container registry access - Use this to link an ECR registry (list repositories and images only)"
+echo "  4) Container registry access with push - Same as 3, plus push to facets/* repositories"
 ACCESS_MODE=""
 read -r -p "Enter choice [1]: " ACCESS_MODE || true
 
@@ -213,6 +217,45 @@ if [ "$ACCESS_MODE" = "3" ]; then
         ],
         "Effect": "Allow",
         "Resource": "*"
+      }
+    ]
+}
+POLICY
+elif [ "$ACCESS_MODE" = "4" ]; then
+    echo ""
+    echo "Container registry access with push selected. Continuing with ECR list permissions and push to facets/* only..."
+    echo ""
+    SCOPE=CONTAINER_REGISTRY_PUSH
+    POLICY_DESC="ECR list repositories and images; create facets/* repositories, push to them and set their tag and lifecycle rules (lifecycle rules can expire images); no image pull"
+    cat > "$POLICY_FILE" <<'POLICY'
+{
+    "Version": "2012-10-17",
+    "Statement": [
+      {
+        "Action": [
+          "ecr:DescribeRepositories",
+          "ecr:DescribeImages",
+          "ecr:ListImages",
+          "ecr:GetAuthorizationToken"
+        ],
+        "Effect": "Allow",
+        "Resource": "*"
+      },
+      {
+        "Action": [
+          "ecr:CreateRepository",
+          "ecr:PutImageTagMutability",
+          "ecr:GetLifecyclePolicy",
+          "ecr:PutLifecyclePolicy",
+          "ecr:BatchCheckLayerAvailability",
+          "ecr:InitiateLayerUpload",
+          "ecr:UploadLayerPart",
+          "ecr:CompleteLayerUpload",
+          "ecr:PutImage",
+          "ecr:BatchGetImage"
+        ],
+        "Effect": "Allow",
+        "Resource": "arn:aws:ecr:*:*:repository/facets/*"
       }
     ]
 }
@@ -294,7 +337,7 @@ echo "Generated External ID: $EXTERNAL_ID"
 TRUST_POLICY=$(trust_policy "$ACCOUNT_ID" "$EXTERNAL_ID" ${TRUSTED[@]+"${TRUSTED[@]}"})
 
 CREATE_ROLE_OUTPUT=$(aws iam create-role --role-name "$ROLE_NAME" --assume-role-policy-document "$TRUST_POLICY" --description "Role created from external policy JSON") \
-    || die "Failed to create IAM role. Ensure you have the necessary permissions."
+    || die "Failed to create IAM role $ROLE_NAME. If it already exists, link again from Facets with a new account name; an existing role is not changed. Otherwise check your IAM permissions."
 
 ROLE_ARN=$(echo "$CREATE_ROLE_OUTPUT" | jq -r .Role.Arn)
 echo "Role created successfully: $ROLE_ARN"
