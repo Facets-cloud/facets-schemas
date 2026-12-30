@@ -40,13 +40,13 @@ confirm() {
 }
 # --- end of shared block
 
-# policy_summary <policy file>: one line naming what the policy allows.
+# policy_summary <policy file>: every allowed action, grouped under the resource it applies to.
 policy_summary() {
-    jq -r '[.Statement[] | select(.Effect == "Allow")] as $s
-        | ([$s[] | [.Action] | flatten[]] | unique) as $a
-        | ([$s[] | {r: ([.Resource] | flatten | join(", ")), n: ([.Action] | flatten | length)}]
-            | group_by(.r) | map("\(map(.n) | add) on \(if .[0].r == "*" then "all resources" else .[0].r end)")) as $on
-        | "\($a | length) allowed actions \(if $on == ["\($a | length) on all resources"] then "on all resources" else "(" + ($on | join("; ")) + ")" end): \($a[0:8] | join(", "))\(if ($a | length) > 8 then ", ..." else "" end)"' "$1"
+    jq -r '[.Statement | if type == "array" then .[] else . end | select(.Effect == "Allow")
+        | {r: (if .NotResource then "everything except " + ([.NotResource] | flatten | join(", "))
+               else ([.Resource // "(no resource)"] | flatten) as $r | if ($r | index("*")) then "all resources" else ($r | join(", ")) end end),
+           a: (if .NotAction then ["everything except " + ([.NotAction] | flatten | join(", "))] else [.Action] | flatten end)}]
+        | group_by(.r) | map((map(.a[]) | unique) as $a | "\($a | length) on \(.[0].r): \($a | join(", "))") | join("; ")' "$1"
 }
 # trust_policy <facets account> <external id> <trusted role ARN>...
 trust_policy() {
@@ -226,7 +226,7 @@ elif [ "$ACCESS_MODE" = "4" ]; then
     echo "Container registry access with push selected. Continuing with ECR list permissions and push to facets/* only..."
     echo ""
     SCOPE=CONTAINER_REGISTRY_PUSH
-    POLICY_DESC="ECR list repositories and images, push to facets/* repositories, no pull"
+    POLICY_DESC="ECR list repositories and images; create facets/* repositories, push to them and set their tag and lifecycle rules (lifecycle rules can expire images); no image pull"
     cat > "$POLICY_FILE" <<'POLICY'
 {
     "Version": "2012-10-17",
@@ -337,7 +337,7 @@ echo "Generated External ID: $EXTERNAL_ID"
 TRUST_POLICY=$(trust_policy "$ACCOUNT_ID" "$EXTERNAL_ID" ${TRUSTED[@]+"${TRUSTED[@]}"})
 
 CREATE_ROLE_OUTPUT=$(aws iam create-role --role-name "$ROLE_NAME" --assume-role-policy-document "$TRUST_POLICY" --description "Role created from external policy JSON") \
-    || die "Failed to create IAM role. Ensure you have the necessary permissions."
+    || die "Failed to create IAM role $ROLE_NAME. If it already exists, link again from Facets with a new account name; an existing role is not changed. Otherwise check your IAM permissions."
 
 ROLE_ARN=$(echo "$CREATE_ROLE_OUTPUT" | jq -r .Role.Arn)
 echo "Role created successfully: $ROLE_ARN"
